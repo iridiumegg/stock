@@ -20,11 +20,13 @@ create table if not exists stock.settings (
 );
 insert into stock.settings default values on conflict do nothing;
 
--- One row at most, so there is exactly one admin.
+-- The people who can open the admin pages. Add them with add-admin.sql.
 create table if not exists stock.admin (
-  only_row boolean primary key default true check (only_row),
   user_id uuid not null references auth.users(id) on delete cascade
 );
+alter table stock.admin drop column if exists only_row;   -- early versions allowed one admin
+alter table stock.admin add column if not exists name text not null default 'Admin' check (length(name) between 1 and 80);
+create unique index if not exists admin_user_id_key on stock.admin (user_id);
 
 create table if not exists stock.items (
   id uuid primary key default gen_random_uuid(),
@@ -84,6 +86,8 @@ create table if not exists stock.movements (
   reverses_id bigint unique references stock.movements(id),
   created_at timestamptz not null default now()
 );
+-- Name of the admin who made the change; empty when a technician did.
+alter table stock.movements add column if not exists by_admin text not null default '';
 create index if not exists movements_item on stock.movements (item_id, id desc);
 create index if not exists movements_job on stock.movements (job_id, id desc);
 create index if not exists movements_tech on stock.movements (tech_id, id desc);
@@ -133,8 +137,9 @@ begin
   end if;
   if v_after > 10000000 then raise exception 'That quantity is too large.'; end if;
   update items set qty = v_after, updated_at = now() where id = p_item;
-  insert into movements (batch_id, kind, item_id, delta, qty_after, job_id, tech_id, note, reverses_id)
-  values (p_batch, p_kind, p_item, p_delta, v_after, p_job, p_tech, left(btrim(coalesce(p_note,'')),300), p_reverses);
+  insert into movements (batch_id, kind, item_id, delta, qty_after, job_id, tech_id, note, reverses_id, by_admin)
+  values (p_batch, p_kind, p_item, p_delta, v_after, p_job, p_tech, left(btrim(coalesce(p_note,'')),300), p_reverses,
+    coalesce((select name from admin where user_id = auth.uid()), ''));
   return v_after;
 end $$;
 
@@ -402,7 +407,7 @@ begin
   return (
     with hit as (
       select m.id, m.created_at, m.kind, m.delta, m.qty_after, m.note, m.reverses_id,
-             i.stock_no, i.name as item, i.unit, j.job_no, j.name as job, coalesce(t.name, 'Admin') as who
+             i.stock_no, i.name as item, i.unit, j.job_no, j.name as job, coalesce(t.name, nullif(m.by_admin, ''), 'Admin') as who
         from movements m join items i on i.id = m.item_id
         left join jobs j on j.id = m.job_id left join techs t on t.id = m.tech_id
        where (p_kind is null or m.kind = p_kind) and (p_tech is null or m.tech_id = p_tech)
@@ -448,7 +453,7 @@ begin
     raise exception 'Only a take or return can be undone.';
   end if;
   perform stock.move(m.item_id, case m.kind when 'take' then 'return' else 'take' end, -m.delta,
-    gen_random_uuid(), m.job_id, m.tech_id, 'Admin undid entry ' || m.id, m.id);
+    gen_random_uuid(), m.job_id, m.tech_id, (select name from admin where user_id = auth.uid()) || ' undid entry ' || m.id, m.id);
 exception when unique_violation then raise exception 'That entry was already undone.';
 end $$;
 

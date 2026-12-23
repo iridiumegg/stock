@@ -33,7 +33,7 @@ function showLogin(message = "") {
   $(".link").onclick = async () => {
     if (!f.email.reportValidity()) return;
     const { error } = await db.auth.resetPasswordForEmail(f.email.value, { redirectTo: location.origin + location.pathname });
-    if (error) say(error.message); else toast("If that email is the admin, a reset link is on its way.");
+    if (error) say(error.message); else toast("If that email belongs to an admin, a reset link is on its way.");
   };
 }
 
@@ -51,7 +51,7 @@ async function start() {
   const { data } = await db.auth.getSession();
   if (!data.session) return showLogin();
   try { state = await call("admin_state"); } catch (e) {
-    if (e.code === "42501") { await db.auth.signOut(); return showLogin("That account is not the stock room admin."); }
+    if (e.code === "42501") { await db.auth.signOut(); return showLogin("That account is not a stock room admin."); }
     if (e.code === "PGRST301" || e.code === "PGRST303") { await db.auth.signOut({ scope: "local" }); return showLogin("Please sign in again."); }
     gate(`<p class="alert" role="alert">${h(e.message)}</p><button class="btn" id="again">Try again</button>`);
     $("#again").onclick = start; return;

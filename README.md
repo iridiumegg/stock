@@ -1,11 +1,11 @@
 # ES2 Stock Room
 
-Technicians tap an NFC chip, pick parts, set quantities and choose a job. One admin manages parts, jobs, people and history.
+Technicians tap an NFC chip, pick parts, set quantities and choose a job. Admins manage parts, jobs, people and history.
 
 | Page | Who | Address |
 |---|---|---|
 | Technician app | Everyone, after tapping the chip | `https://iridiumegg.github.io/stock/` |
-| Admin | One person | `https://iridiumegg.github.io/stock/admin.html` |
+| Admin | Anyone added as an admin | `https://iridiumegg.github.io/stock/admin.html` |
 
 GitHub Pages serves the screens. The data lives in Supabase, a hosted Postgres database.
 
@@ -19,11 +19,13 @@ For this copy, the database (Supabase project `es2-stockroom`), sample data and 
 2. Open **SQL Editor > New query**, paste all of `supabase/setup.sql`, and press **Run**.
 3. Run `supabase/sample-data.sql` the same way if you want sample parts to try.
 
-### 2. Create the admin
+### 2. Create the admins
+
+Do this once for each person.
 
 1. Go to **Authentication > Users > Add user**. Enter the admin's email and a long password, and tick auto-confirm.
-2. Open `supabase/set-admin.sql`, change the email on the marked line, and run it in the SQL Editor.
-3. Under **Authentication > Sign In / Providers**, turn off new user signups. Nobody else needs an account.
+2. Open `supabase/add-admin.sql`, change the email and name, and run it in the SQL Editor.
+3. Under **Authentication > Sign In / Providers**, turn off new user signups. Technicians do not need an account.
 
 ### 3. Connect the app
 
@@ -54,8 +56,8 @@ iPhone XS and newer read the chip with no app. Android needs NFC turned on. On m
 - **History is permanent.** Undo adds a second entry; it never erases the first. Parts, jobs and people with history are hidden or turned off instead of deleted. Clearing sample data is the one exception.
 - **PINs:** five wrong tries lock a name for 15 minutes, and longer each time after. Resetting the PIN unlocks it and signs that person out of every phone.
 - **Phones stay signed in for up to 90 days.** iPhones may clear this sooner if the app is not used for a week. The person taps the chip and enters the PIN again.
-- **Password resets:** Supabase only emails members of your Supabase organization until you add your own mail server (Authentication > Emails > SMTP Settings). Without that, a forgotten admin password means deleting the user, adding them again and rerunning `set-admin.sql`. No stock data is lost.
-- **To change the admin,** add the new person under Authentication, then run `set-admin.sql` again.
+- **Password resets:** Supabase only emails members of your Supabase organization until you add your own mail server (Authentication > Emails > SMTP Settings). Without that, a forgotten admin password means deleting the user, adding them again and rerunning `add-admin.sql`. No stock data is lost.
+- **To add an admin,** add the person under Authentication, then run `add-admin.sql`. To remove one, delete their user. Their name stays in the history.
 
 ## CSV import
 
