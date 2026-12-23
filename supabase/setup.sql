@@ -86,6 +86,20 @@ create table if not exists stock.movements (
   reverses_id bigint unique references stock.movements(id),
   created_at timestamptz not null default now()
 );
+-- Material on the shelf that belongs to a job. items.qty is general stock only.
+create table if not exists stock.job_stock (
+  item_id uuid not null references stock.items(id) on delete cascade,
+  job_id uuid not null references stock.jobs(id),
+  qty integer not null check (qty >= 0),
+  primary key (item_id, job_id)
+);
+-- Whose material a row changed: a job's, or general stock when empty.
+-- (movements.job_id is the job the parts were used on.)
+alter table stock.movements add column if not exists held_job_id uuid references stock.jobs(id);
+create index if not exists movements_held on stock.movements (held_job_id, id desc);
+alter table stock.movements drop constraint if exists movements_kind_check;
+alter table stock.movements add constraint movements_kind_check
+  check (kind in ('take','return','receive','remove','count','move'));
 -- Name of the admin who made the change; empty when a technician did.
 alter table stock.movements add column if not exists by_admin text not null default '';
 create index if not exists movements_item on stock.movements (item_id, id desc);
@@ -121,27 +135,46 @@ end $$;
 
 -- The only place stock levels change. Locks the row so two phones cannot
 -- take the same last part.
+drop function if exists stock.move(uuid,text,integer,uuid,uuid,uuid,text,bigint);
 create or replace function stock.move(
   p_item uuid, p_kind text, p_delta integer, p_batch uuid,
   p_job uuid default null, p_tech uuid default null,
-  p_note text default '', p_reverses bigint default null
+  p_note text default '', p_reverses bigint default null, p_held uuid default null
 ) returns integer
 language plpgsql security definer set search_path = stock, pg_temp as $$
-declare it items; v_after bigint;
+declare it items; v_now integer; v_after bigint;
 begin
   select * into it from items where id = p_item for update;
   if not found then raise exception 'That part no longer exists.'; end if;
-  v_after := it.qty::bigint + p_delta;
-  if v_after < 0 then
-    raise exception 'Only % % of "%" on hand.', it.qty, it.unit, it.name using errcode = 'P0001';
+  if p_held is null then v_now := it.qty;
+  else
+    select qty into v_now from job_stock where item_id = p_item and job_id = p_held;
+    v_now := coalesce(v_now, 0);
+  end if;
+  v_after := v_now::bigint + p_delta;
+  if v_after < 0 and p_held is null then
+    raise exception 'Only % % of "%" in stock.', v_now, it.unit, it.name;
+  elsif v_after < 0 then
+    raise exception 'Only % % of "%" held for job %.', v_now, it.unit, it.name, (select job_no from jobs where id = p_held);
   end if;
   if v_after > 10000000 then raise exception 'That quantity is too large.'; end if;
-  update items set qty = v_after, updated_at = now() where id = p_item;
-  insert into movements (batch_id, kind, item_id, delta, qty_after, job_id, tech_id, note, reverses_id, by_admin)
-  values (p_batch, p_kind, p_item, p_delta, v_after, p_job, p_tech, left(btrim(coalesce(p_note,'')),300), p_reverses,
+  if p_held is null then
+    update items set qty = v_after, updated_at = now() where id = p_item;
+  else
+    insert into job_stock values (p_item, p_held, v_after) on conflict (item_id, job_id) do update set qty = excluded.qty;
+  end if;
+  insert into movements (batch_id, kind, item_id, delta, qty_after, job_id, tech_id, note, reverses_id, held_job_id, by_admin)
+  values (p_batch, p_kind, p_item, p_delta, v_after, p_job, p_tech, left(btrim(coalesce(p_note,'')),300), p_reverses, p_held,
     coalesce((select name from admin where user_id = auth.uid()), ''));
   return v_after;
 end $$;
+
+-- Material held for jobs, for one part.
+create or replace function stock.held(p_item uuid) returns json
+language sql stable security definer set search_path = stock, pg_temp as
+$$ select coalesce(json_agg(json_build_object('job_id', j.id, 'job_no', j.job_no, 'name', j.name, 'qty', h.qty)
+     order by j.job_no collate stock.natural_order), '[]') from job_stock h join jobs j on j.id = h.job_id
+    where h.item_id = p_item and h.qty > 0 $$;
 
 -- 3A. TECHNICIAN FUNCTIONS ---------------------------------------------------
 create or replace function public.room_techs(p_key text) returns json
@@ -197,7 +230,7 @@ begin
   return json_build_object(
     'name', (select name from techs where id = v_tech),
     'items', (select coalesce(json_agg(json_build_object('id', id, 'stock_no', stock_no, 'name', name,
-        'category', category, 'location', location, 'unit', unit, 'qty', qty, 'min_qty', min_qty)
+        'category', category, 'location', location, 'unit', unit, 'qty', qty, 'min_qty', min_qty, 'held', stock.held(id))
         order by stock_no collate stock.natural_order), '[]') from items where not archived),
     'jobs', (select coalesce(json_agg(json_build_object('id', id, 'job_no', job_no, 'name', name)
         order by job_no collate stock.natural_order desc), '[]') from jobs where open),
@@ -206,11 +239,11 @@ begin
          where m.tech_id = v_tech group by m.job_id order by last desc limit 3) r));
 end $$;
 
--- p_lines: [{"item":"<uuid>","qty":2}, ...]. p_batch is made on the phone, so
+-- p_lines: [{"item":"<uuid>","qty":2,"from":"<job uuid, or null for stock>"}, ...]. p_batch is made on the phone, so
 -- pressing the button again after a dropped signal never counts twice.
 create or replace function public.tech_submit(p_token text, p_batch uuid, p_kind text, p_job uuid, p_lines jsonb) returns json
 language plpgsql security definer set search_path = stock, pg_temp as $$
-declare v_tech uuid := stock.tech_from_token(p_token); r record; v_owner uuid; v_out bigint;
+declare v_tech uuid := stock.tech_from_token(p_token); r record; o record; v_owner uuid; v_left bigint;
 begin
   if p_kind is null or p_kind not in ('take','return') then raise exception 'Choose take or return.'; end if;
   if p_batch is null then raise exception 'Missing checkout number. Refresh and try again.'; end if;
@@ -231,21 +264,29 @@ begin
     raise exception 'Every quantity must be a whole number above zero.';
   end if;
   -- Fixed lock order, so two large checkouts cannot deadlock.
-  for r in select (l->>'item')::uuid as item, sum((l->>'qty')::int)::int as qty
-             from jsonb_array_elements(p_lines) l group by 1 order by 1 loop
+  for r in select (l->>'item')::uuid as item, (l->>'from')::uuid as held, sum((l->>'qty')::int)::int as qty
+             from jsonb_array_elements(p_lines) l group by 1, 2 order by 1, 2 loop
     if exists (select 1 from items where id = r.item and archived) then
       raise exception 'One of those parts was removed from the list. Refresh and try again.';
     end if;
-    if p_kind = 'return' then
-      -- Nobody can return more to the shelf than this job took from it.
-      perform 1 from items where id = r.item for update;
-      select coalesce(-sum(delta), 0) into v_out from movements where item_id = r.item and job_id = p_job;
-      if r.qty > v_out then
-        raise exception 'Only % of "%" logged out to this job. Check the job number, or ask the admin to add the rest.',
-          greatest(v_out, 0), (select name from items where id = r.item);
-      end if;
+    if p_kind = 'take' then
+      perform stock.move(r.item, 'take', -r.qty, p_batch, p_job, v_tech, '', null, r.held);
+      continue;
     end if;
-    perform stock.move(r.item, p_kind, case when p_kind = 'take' then -r.qty else r.qty end, p_batch, p_job, v_tech);
+    -- Nobody can return more than this job took. Parts go back to whoever owned
+    -- them: job material first, then stock.
+    perform 1 from items where id = r.item for update;
+    v_left := r.qty;
+    for o in select held_job_id, -sum(delta) as qty from movements where item_id = r.item and job_id = p_job
+              group by held_job_id having -sum(delta) > 0 order by held_job_id is null, held_job_id = p_job desc, held_job_id loop
+      exit when v_left = 0;
+      perform stock.move(r.item, 'return', least(v_left, o.qty)::int, p_batch, p_job, v_tech, '', null, o.held_job_id);
+      v_left := v_left - least(v_left, o.qty);
+    end loop;
+    if v_left > 0 then
+      raise exception 'Only % of "%" logged out to this job. Check the job number, or ask the admin to add the rest.',
+        r.qty - v_left, (select name from items where id = r.item);
+    end if;
   end loop;
   return json_build_object('ok', true);
 end $$;
@@ -255,8 +296,8 @@ language plpgsql stable security definer set search_path = stock, pg_temp as $$
 declare v_tech uuid := stock.tech_from_token(p_token);
 begin
   return (select coalesce(json_agg(x order by x.id desc), '[]') from (
-    select m.id, m.created_at, m.kind, m.delta, m.note, i.name as item, i.stock_no, i.unit, j.job_no, j.name as job
-      from movements m join items i on i.id = m.item_id left join jobs j on j.id = m.job_id
+    select m.id, m.created_at, m.kind, m.delta, m.note, i.name as item, i.stock_no, i.unit, j.job_no, j.name as job, h.job_no as held_no
+      from movements m join items i on i.id = m.item_id left join jobs j on j.id = m.job_id left join jobs h on h.id = m.held_job_id
      where m.tech_id = v_tech order by m.id desc limit 60) x);
 end $$;
 
@@ -269,7 +310,7 @@ begin
     'room_key', (select room_key from settings),
     'has_sample', exists (select 1 from items where is_sample) or exists (select 1 from jobs where is_sample)
                or exists (select 1 from techs where is_sample),
-    'items', (select coalesce(json_agg(to_jsonb(i) - 'created_at'), '[]') from items i),
+    'items', (select coalesce(json_agg(to_jsonb(i) - 'created_at' || jsonb_build_object('held', stock.held(i.id))), '[]') from items i),
     'jobs', (select coalesce(json_agg(to_jsonb(j) || jsonb_build_object(
         'units', coalesce(u.units, 0), 'last_at', u.last_at)), '[]')
         from jobs j left join (select job_id, -sum(delta) as units, max(created_at) as last_at
@@ -280,8 +321,9 @@ begin
         from techs t));
 end $$;
 
+drop function if exists public.admin_save_item(uuid,text,text,text,text,text,integer,integer);
 create or replace function public.admin_save_item(p_id uuid, p_stock_no text, p_name text, p_category text,
-  p_location text, p_unit text, p_min integer, p_qty integer default 0) returns uuid
+  p_location text, p_unit text, p_min integer, p_qty integer default 0, p_job uuid default null) returns uuid
 language plpgsql security definer set search_path = stock, pg_temp as $$
 declare v_id uuid := p_id;
 begin
@@ -295,7 +337,7 @@ begin
     values (btrim(p_stock_no), btrim(p_name), btrim(coalesce(p_category,'')), btrim(coalesce(p_location,'')),
             coalesce(nullif(btrim(p_unit),''),'ea'), greatest(coalesce(p_min,0),0)) returning id into v_id;
     if coalesce(p_qty,0) > 0 then
-      perform stock.move(v_id, 'receive', p_qty, gen_random_uuid(), null, null, 'Starting quantity');
+      perform stock.move(v_id, 'receive', p_qty, gen_random_uuid(), null, null, 'Starting quantity', null, p_job);
     end if;
   else
     update items set stock_no = btrim(p_stock_no), name = btrim(p_name), category = btrim(coalesce(p_category,'')),
@@ -309,19 +351,49 @@ exception when unique_violation then
 end $$;
 
 -- receive adds p_qty, remove subtracts it, count sets the shelf quantity to it.
-create or replace function public.admin_adjust(p_item uuid, p_kind text, p_qty integer, p_note text) returns integer
+-- p_job picks that job's material; empty means general stock.
+drop function if exists public.admin_adjust(uuid,text,integer,text);
+create or replace function public.admin_adjust(p_item uuid, p_kind text, p_qty integer, p_note text, p_job uuid default null) returns integer
 language plpgsql security definer set search_path = stock, pg_temp as $$
-declare v_now integer;
+declare v_now integer; v_delta integer;
 begin
   perform stock.require_admin();
   if p_qty is null or p_qty < 0 or (p_qty = 0 and p_kind <> 'count') then raise exception 'Enter a quantity.'; end if;
   select qty into v_now from items where id = p_item for update;
   if not found then raise exception 'That part no longer exists.'; end if;
-  if p_kind = 'receive' then return stock.move(p_item, 'receive', p_qty, gen_random_uuid(), null, null, p_note);
-  elsif p_kind = 'remove' then return stock.move(p_item, 'remove', -p_qty, gen_random_uuid(), null, null, p_note);
-  elsif p_kind = 'count' then return stock.move(p_item, 'count', p_qty - v_now, gen_random_uuid(), null, null, p_note);
+  if p_job is not null then
+    v_now := coalesce((select qty from job_stock where item_id = p_item and job_id = p_job), 0);
   end if;
-  raise exception 'Unknown stock change.';
+  v_delta := case p_kind when 'receive' then p_qty when 'remove' then -p_qty when 'count' then p_qty - v_now end;
+  if v_delta is null then raise exception 'Unknown stock change.'; end if;
+  return stock.move(p_item, p_kind, v_delta, gen_random_uuid(), null, null, p_note, null, p_job);
+end $$;
+
+-- Moves material on the shelf between general stock (empty) and jobs.
+create or replace function public.admin_move(p_item uuid, p_from uuid, p_to uuid, p_qty integer, p_note text default '') returns void
+language plpgsql security definer set search_path = stock, pg_temp as $$
+declare b uuid := gen_random_uuid();
+begin
+  perform stock.require_admin();
+  if p_qty is null or p_qty < 1 then raise exception 'Enter a quantity.'; end if;
+  if p_from is not distinct from p_to then raise exception 'Choose two different places.'; end if;
+  perform stock.move(p_item, 'move', -p_qty, b, null, null, p_note, null, p_from);
+  perform stock.move(p_item, 'move', p_qty, b, null, null, p_note, null, p_to);
+end $$;
+
+-- Job close-out: everything still held for a job goes to general stock.
+create or replace function public.admin_release_job(p_job uuid) returns integer
+language plpgsql security definer set search_path = stock, pg_temp as $$
+declare r record; b uuid := gen_random_uuid(); n integer := 0;
+begin
+  perform stock.require_admin();
+  perform 1 from items i where exists (select 1 from job_stock h where h.item_id = i.id and h.job_id = p_job) order by id for update;
+  for r in select item_id, qty from job_stock where job_id = p_job and qty > 0 order by item_id loop
+    perform stock.move(r.item_id, 'move', -r.qty, b, null, null, 'Job material moved to stock', null, p_job);
+    perform stock.move(r.item_id, 'move', r.qty, b, null, null, 'Job material moved to stock');
+    n := n + 1;
+  end loop;
+  return n;
 end $$;
 
 -- A part with history is hidden, not erased, so old records still read right.
@@ -358,7 +430,7 @@ language plpgsql security definer set search_path = stock, pg_temp as $$
 begin
   perform stock.require_admin();
   perform 1 from jobs where id = p_id for update;
-  if exists (select 1 from movements where job_id = p_id) then
+  if exists (select 1 from movements where job_id = p_id or held_job_id = p_id) then
     update jobs set open = false where id = p_id; return 'closed';
   end if;
   delete from jobs where id = p_id; return 'deleted';
@@ -407,19 +479,20 @@ begin
   return (
     with hit as (
       select m.id, m.created_at, m.kind, m.delta, m.qty_after, m.note, m.reverses_id,
-             i.stock_no, i.name as item, i.unit, j.job_no, j.name as job, coalesce(t.name, nullif(m.by_admin, ''), 'Admin') as who
+             i.stock_no, i.name as item, i.unit, j.job_no, j.name as job, coalesce(t.name, nullif(m.by_admin, ''), 'Admin') as who,
+             h.job_no as held_no, h.name as held
         from movements m join items i on i.id = m.item_id
-        left join jobs j on j.id = m.job_id left join techs t on t.id = m.tech_id
+        left join jobs j on j.id = m.job_id left join jobs h on h.id = m.held_job_id left join techs t on t.id = m.tech_id
        where (p_kind is null or m.kind = p_kind) and (p_tech is null or m.tech_id = p_tech)
-         and (p_job is null or m.job_id = p_job) and (p_item is null or m.item_id = p_item)
+         and (p_job is null or m.job_id = p_job or m.held_job_id = p_job) and (p_item is null or m.item_id = p_item)
          and (p_from is null or m.created_at >= p_from) and (p_to is null or m.created_at < p_to)
     ), page as (
       select row_number() over () as n, o.* from (
         select * from hit order by
           case when p_sort = 'stock' and not p_desc then stock_no end collate stock.natural_order asc,
           case when p_sort = 'stock' and p_desc then stock_no end collate stock.natural_order desc,
-          case when p_sort = 'job' and not p_desc then job_no end collate stock.natural_order asc nulls last,
-          case when p_sort = 'job' and p_desc then job_no end collate stock.natural_order desc nulls last,
+          case when p_sort = 'job' and not p_desc then coalesce(job_no, held_no) end collate stock.natural_order asc nulls last,
+          case when p_sort = 'job' and p_desc then coalesce(job_no, held_no) end collate stock.natural_order desc nulls last,
           case when p_sort = 'who' and not p_desc then who end collate stock.natural_order asc,
           case when p_sort = 'who' and p_desc then who end collate stock.natural_order desc,
           case when p_sort = 'time' and not p_desc then id end asc, id desc
@@ -453,7 +526,7 @@ begin
     raise exception 'Only a take or return can be undone.';
   end if;
   perform stock.move(m.item_id, case m.kind when 'take' then 'return' else 'take' end, -m.delta,
-    gen_random_uuid(), m.job_id, m.tech_id, (select name from admin where user_id = auth.uid()) || ' undid entry ' || m.id, m.id);
+    gen_random_uuid(), m.job_id, m.tech_id, (select name from admin where user_id = auth.uid()) || ' undid entry ' || m.id, m.id, m.held_job_id);
 exception when unique_violation then raise exception 'That entry was already undone.';
 end $$;
 
@@ -523,7 +596,7 @@ begin
   delete from movements where item_id in (select id from items where is_sample) and reverses_id is not null;
   delete from movements where item_id in (select id from items where is_sample);
   delete from items where is_sample;
-  delete from jobs j where is_sample and not exists (select 1 from movements m where m.job_id = j.id);
+  delete from jobs j where is_sample and not exists (select 1 from movements m where j.id in (m.job_id, m.held_job_id));
   delete from techs t where is_sample and not exists (select 1 from movements m where m.tech_id = t.id);
   update jobs set is_sample = false where is_sample;
   update techs set is_sample = false where is_sample;
@@ -545,7 +618,7 @@ begin
 end $$;
 revoke all on all tables in schema stock from public, anon, authenticated;
 do $$ declare t text; begin
-  foreach t in array array['settings','admin','items','jobs','techs','sessions','movements'] loop
+  foreach t in array array['settings','admin','items','jobs','techs','sessions','job_stock','movements'] loop
     execute format('alter table stock.%I enable row level security', t);
   end loop;
 end $$;

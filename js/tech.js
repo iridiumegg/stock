@@ -1,4 +1,4 @@
-import { configured, makeClient, rpc, h, $, fmt, when, matches, stockTag, store, toast, setupNeeded } from "./common.js";
+import { configured, makeClient, rpc, h, $, fmt, when, matches, stockTag, store, toast, setupNeeded } from "./common.js?v=2";
 
 const app = $("#app");
 const db = configured ? makeClient(false) : null;
@@ -13,7 +13,10 @@ if (!cart || Date.now() - cart.at > CART_HOURS * 36e5) cart = newCart();
 const saveCart = () => { cart.at = Date.now(); store.set("cart", cart); };
 const token = () => store.get("token");
 const item = (id) => state.items.find((i) => i.id === id);
-const lines = () => Object.entries(cart.lines).map(([id, qty]) => ({ ...item(id), id, take: qty })).filter((l) => l.name);
+// A list entry is keyed by part, or "part:job" when the parts belong to a job.
+const held = (key) => { const [id, job] = key.split(":"); return job ? item(id)?.held.find((x) => x.job_id === job) : null; };
+const known = (key) => item(key.split(":")[0]) && (!key.includes(":") || held(key));
+const lines = () => Object.entries(cart.lines).filter(([k]) => known(k)).map(([key, qty]) => ({ ...item(key.split(":")[0]), key, take: qty, from: held(key) }));
 const uuid = () => crypto.randomUUID();
 const go = (step) => { if (location.hash === "#" + step) render(); else location.hash = step; };
 const replace = (step) => { history.replaceState(null, "", "#" + step); render(); };
@@ -93,7 +96,7 @@ async function start() {
   try {
     await load();
     // Drop anything that left the list, or that no longer has enough stock.
-    for (const id of Object.keys(cart.lines)) if (!item(id)) delete cart.lines[id];
+    for (const id of Object.keys(cart.lines)) if (!known(id)) delete cart.lines[id];
     if (cart.job && !state.jobs.some((j) => j.id === cart.job)) cart.job = null;
     const s = location.hash.slice(1);
     if (["parts", "log"].includes(s)) render(); else replace("parts");
@@ -123,37 +126,40 @@ function partsScreen() {
   app.innerHTML = top("ES2 Stock Room", "My log", "log") + `<main class="page stack">
     <div class="row" style="justify-content:space-between"><h1>Hi, ${h(state.name)}</h1><button class="link" data-do="out">Not you?</button></div>
     <div class="seg"><button data-kind="take" aria-pressed="${cart.kind === "take"}">Take parts</button><button data-kind="return" aria-pressed="${cart.kind === "return"}">Return parts</button></div>
-    <input type="search" placeholder="Search part, stock # or bin" aria-label="Search parts" value="${h(query)}">
+    <input type="search" placeholder="Search part, stock #, bin or job #" aria-label="Search parts" value="${h(query)}">
     ${cats.length > 1 ? `<div class="chips">${["", ...cats].map((c) => `<button data-cat="${h(c)}" aria-pressed="${c === category}">${h(c || "All")}</button>`).join("")}</div>` : ""}
     <div id="list"></div></main><div id="bar"></div>`;
   $("input[type=search]").oninput = (e) => { query = e.target.value.trim(); listParts(); };
   listParts(); cartBar();
 }
 
-const limit = (i) => cart.kind === "take" ? i.qty : 999999;
+const limit = (key) => cart.kind !== "take" ? 999999 : key.includes(":") ? held(key)?.qty ?? 0 : item(key).qty;
 
-function control(i) {
-  const q = cart.lines[i.id];
-  if (q) return `<span class="step"><button data-step="-1" aria-label="One less">−</button><input inputmode="numeric" pattern="[0-9]*" value="${q}" aria-label="Quantity of ${h(i.name)}"><button data-step="1" aria-label="One more">+</button></span>`;
-  return limit(i) > 0 ? '<button class="btn line small" data-step="1">Add</button>' : "";
+function control(key) {
+  const q = cart.lines[key], from = held(key), what = h(item(key.split(":")[0]).name) + (from ? ` for job ${h(from.job_no)}` : "");
+  if (q) return `<span class="step"><button data-step="-1" aria-label="One less">−</button><input inputmode="numeric" pattern="[0-9]*" value="${q}" aria-label="Quantity of ${what}"><button data-step="1" aria-label="One more">+</button></span>`;
+  return limit(key) > 0 ? `<button class="btn line small" data-step="1" aria-label="Add ${what}">Add</button>` : "";
 }
 
-const binRow = (i) => `<div class="bin ${cart.lines[i.id] ? "picked" : ""}" data-id="${i.id}">
+const source = (i, key, qty, label) => `<div class="act" data-key="${key}"><span class="num"><b style="display:inline">${fmt(qty)}</b> ${h(i.unit)} ${label}</span><span class="ctl">${control(key)}</span></div>`;
+const picked = (id) => Object.keys(cart.lines).some((k) => k.startsWith(id));
+const binRow = (i) => `<div class="bin ${picked(i.id) ? "picked" : ""}" data-id="${i.id}">
   <div class="loc ${i.location ? "" : "none"}">${h(i.location || "No bin")}</div>
-  <div><b>${h(i.name)}</b><span class="meta">${h(i.stock_no)}</span></div>
-  <div class="act"><span class="num"><b style="display:inline">${fmt(i.qty)}</b> ${h(i.unit)} on hand ${stockTag(i)}</span><span class="ctl">${control(i)}</span></div></div>`;
+  <div class="body"><b>${h(i.name)}</b><span class="meta">${h(i.stock_no)}</span>
+  ${source(i, i.id, i.qty, "in stock " + stockTag(i))}
+  ${cart.kind === "take" ? i.held.map((x) => source(i, `${i.id}:${x.job_id}`, x.qty, `for job <b class="nw" style="display:inline-block">${h(x.job_no)}</b>`)).join("") : ""}</div></div>`;
 
 function listParts() {
   const found = state.items.filter((i) => (!category || i.category === category)
-    && matches(`${i.name} ${i.stock_no} ${i.location} ${i.category}`, query));
+    && matches(`${i.name} ${i.stock_no} ${i.location} ${i.category} ${i.held.map((x) => x.job_no + " " + x.name).join(" ")}`, query));
   $("#list").innerHTML = found.map(binRow).join("")
     || `<p class="empty">${state.items.length ? "No parts match. Try fewer words or another category." : "No parts have been added yet. Ask the admin to add them."}</p>`;
 }
 
-function setQty(id, qty) {
-  const i = item(id), max = limit(i);
-  if (qty > max) { qty = max; toast(`Only ${fmt(max)} ${i.unit} on hand. If the shelf has more, tell the admin.`); }
-  if (qty > 0) cart.lines[id] = qty; else delete cart.lines[id];
+function setQty(key, qty) {
+  const max = limit(key), from = held(key);
+  if (qty > max) { qty = max; toast(`Only ${fmt(max)} ${item(key.split(":")[0]).unit} ${from ? "held for job " + from.job_no : "in stock"}. If the shelf has more, tell the admin.`); }
+  if (qty > 0) cart.lines[key] = qty; else delete cart.lines[key];
   saveCart();
 }
 
@@ -180,13 +186,13 @@ function jobScreen() {
   draw();
 }
 
-const lineList = (ls) => `<ul class="lines">${ls.map((l) => `<li><span>${h(l.name)}<br><span class="muted">${h(l.stock_no)}</span></span><span class="num">${fmt(l.take)} ${h(l.unit)}</span></li>`).join("")}</ul>`;
+const lineList = (ls) => `<ul class="lines">${ls.map((l) => `<li><span>${h(l.name)}<br><span class="muted">${h(l.stock_no)}${l.from ? `<br>From job ${h(l.from.job_no)} material` : ""}</span></span><span class="num">${fmt(l.take)} ${h(l.unit)}</span></li>`).join("")}</ul>`;
 
 function reviewScreen() {
   const job = state.jobs.find((j) => j.id === cart.job), take = cart.kind === "take";
   app.innerHTML = top(take ? "Check and take" : "Check and return", "Back", "back") + `<main class="page stack">
     <div class="row" style="justify-content:space-between;flex-wrap:nowrap"><div><h1>Job ${h(job.job_no)}</h1><p>${h(job.name)}</p></div><button class="link" data-do="back" style="white-space:nowrap">Change job</button></div>
-    ${lineList(lines())}<p class="alert" role="alert" hidden></p><button class="link" data-do="parts" style="justify-self:start">Change parts</button></main>
+    ${lineList(lines())}${take ? "" : '<p class="muted">Parts go back to the stock or job they were taken from.</p>'}<p class="alert" role="alert" hidden></p><button class="link" data-do="parts" style="justify-self:start">Change parts</button></main>
     <div class="cartbar"><div class="in"><button class="btn wide" data-do="submit">${take ? "Take these parts" : "Return these parts"}</button></div></div>`;
 }
 
@@ -199,7 +205,7 @@ async function submit(btn) {
   const changed = cart.tried !== now;
   const ls = lines(), job = state.jobs.find((j) => j.id === cart.job);
   try {
-    const res = await rpc(db, "tech_submit", { p_token: token(), p_batch: cart.batch, p_kind: cart.kind, p_job: cart.job, p_lines: ls.map((l) => ({ item: l.id, qty: l.take })) });
+    const res = await rpc(db, "tech_submit", { p_token: token(), p_batch: cart.batch, p_kind: cart.kind, p_job: cart.job, p_lines: ls.map((l) => ({ item: l.id, qty: l.take, from: l.from?.job_id ?? null })) });
     lastDone = { ls, job, kind: cart.kind };
     if (res.repeat && changed) {
       // An earlier try saved, then the list was edited. We cannot tell which list it had.
@@ -232,7 +238,7 @@ async function logScreen() {
   try {
     const rows = await rpc(db, "tech_history", { p_token: token() });
     if (location.hash !== "#log") return;
-    $(".page").innerHTML = rows.length ? `<ul class="lines">${rows.map((r) => `<li><span>${h(r.item)}<br><span class="muted">Job ${h(r.job_no)}, ${h(when(r.created_at))}${r.note ? "<br>" + h(r.note) : ""}</span></span><span class="num">${r.kind === "take" ? "Took" : "Returned"}<br>${fmt(Math.abs(r.delta))} ${h(r.unit)}</span></li>`).join("")}</ul>`
+    $(".page").innerHTML = rows.length ? `<ul class="lines">${rows.map((r) => `<li><span>${h(r.item)}<br><span class="muted">Job ${h(r.job_no)}, ${h(when(r.created_at))}${r.held_no ? `<br>${r.kind === "take" ? "From" : "Back to"} job ${h(r.held_no)} material` : ""}${r.note ? "<br>" + h(r.note) : ""}</span></span><span class="num">${r.kind === "take" ? "Took" : "Returned"}<br>${fmt(Math.abs(r.delta))} ${h(r.unit)}</span></li>`).join("")}</ul>`
       : '<p class="empty">Nothing logged yet. Parts you take will show here.</p>';
   } catch (e) { if (!handle(e)) $(".page").innerHTML = `<p class="alert" role="alert">${h(e.message)}</p>`; }
 }
@@ -255,16 +261,16 @@ app.addEventListener("click", (e) => {
     b.parentElement.querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", x === b));
     listParts();
   } else if (d.step) {
-    const row = b.closest(".bin"), id = row.dataset.id;
-    setQty(id, (cart.lines[id] || 0) + Number(d.step));
+    const row = b.closest(".act"), key = row.dataset.key;
+    setQty(key, (cart.lines[key] || 0) + Number(d.step));
     refreshRow(row);
   } else if (d.job) { cart.job = d.job; saveCart(); go("review"); }
 });
 
 function refreshRow(row) {
-  const id = row.dataset.id;
-  $(".ctl", row).innerHTML = control(item(id));
-  row.classList.toggle("picked", Boolean(cart.lines[id]));
+  const bin = row.closest(".bin");
+  $(".ctl", row).innerHTML = control(row.dataset.key);
+  bin.classList.toggle("picked", picked(bin.dataset.id));
   cartBar();
 }
 app.addEventListener("focusin", (e) => { if (e.target.closest(".step input")) e.target.select(); });
@@ -273,13 +279,13 @@ app.addEventListener("input", (e) => {
   const inp = e.target.closest(".step input");
   if (!inp) return;
   const n = parseInt(inp.value.replace(/\D/g, ""), 10) || 0;
-  if (n > 0) { const id = inp.closest(".bin").dataset.id; setQty(id, n); if (cart.lines[id] !== n) inp.value = cart.lines[id]; cartBar(); }
+  if (n > 0) { const key = inp.closest(".act").dataset.key; setQty(key, n); if (cart.lines[key] !== n) inp.value = cart.lines[key]; cartBar(); }
 });
 app.addEventListener("change", (e) => {
   const inp = e.target.closest(".step input");
   if (!inp) return;
-  const row = inp.closest(".bin");
-  setQty(row.dataset.id, parseInt(inp.value.replace(/\D/g, ""), 10) || 0);
+  const row = inp.closest(".act");
+  setQty(row.dataset.key, parseInt(inp.value.replace(/\D/g, ""), 10) || 0);
   refreshRow(row);
 });
 

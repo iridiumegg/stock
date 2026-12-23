@@ -1,4 +1,4 @@
-import { configured, makeClient, rpc, h, $, fmt, when, natural, matches, stockTag, toast, setupNeeded } from "./common.js";
+import { configured, makeClient, rpc, h, $, fmt, when, natural, matches, stockTag, toast, setupNeeded } from "./common.js?v=2";
 
 const app = $("#app");
 const db = configured ? makeClient(true) : null;
@@ -9,7 +9,9 @@ let jobs = { q: "", show: "open", sort: "job_no", desc: true };
 const freshHist = () => ({ kind: "", tech: "", job: "", item: "", from: "", to: "", sort: "time", desc: true });
 let hist = freshHist(), histRows = [], histRun = 0;
 
-const KIND = { take: "Taken", return: "Returned", receive: "Received", remove: "Removed", count: "Count set" };
+const KIND = { take: "Taken", return: "Returned", receive: "Received", remove: "Removed", count: "Count set", move: "Moved" };
+const heldQty = (i) => i.held.reduce((n, x) => n + x.qty, 0);
+const openJobs = () => state.jobs.filter((j) => j.open).sort((a, b) => natural(b.job_no, a.job_no));
 const signed = (n) => (n > 0 ? "+" : n < 0 ? "−" : "") + fmt(Math.abs(n));
 const call = (name, args) => rpc(db, name, args);
 
@@ -88,22 +90,22 @@ function inventory() {
   const cats = [...new Set(state.items.map((i) => i.category).filter(Boolean))].sort();
   if (!cats.includes(inv.cat)) inv.cat = "";
   main(`<div class="head"><h1>Inventory</h1><div class="row"><button class="btn line small" data-do="item-import">Import CSV</button><button class="btn line small" data-do="item-export">Export CSV</button><button class="btn small" data-do="item-new">Add part</button></div></div>
-    <div class="filters"><input type="search" placeholder="Search part, stock # or bin" aria-label="Search inventory" value="${h(inv.q)}">
+    <div class="filters"><input type="search" placeholder="Search part, stock #, bin or job #" aria-label="Search inventory" value="${h(inv.q)}">
     <select aria-label="Category" data-f="cat">${opts([["", "All categories"], ...cats.map((c) => [c, c])], inv.cat)}</select>
-    <select aria-label="Show" data-f="show">${opts([["all", "All parts"], ["low", "Low or out"], ["archived", "Removed parts"]], inv.show)}</select>
-    ${sortPick(inv, { stock_no: "Stock #", name: "Part", category: "Category", location: "Bin", qty: "On hand" })}</div><div id="t"></div>`);
+    <select aria-label="Show" data-f="show">${opts([["all", "All parts"], ["low", "Low or out"], ["held", "Held for jobs"], ["archived", "Removed parts"]], inv.show)}</select>
+    ${sortPick(inv, { stock_no: "Stock #", name: "Part", category: "Category", location: "Bin", qty: "In stock" })}</div><div id="t"></div>`);
   wire(inv, drawInv); drawInv();
 }
 function invRows() {
-  return sortBy(state.items.filter((i) => i.archived === (inv.show === "archived") && (inv.show !== "low" || stockTag(i))
-    && (!inv.cat || i.category === inv.cat) && matches(`${i.stock_no} ${i.name} ${i.location} ${i.category}`, inv.q)), inv);
+  return sortBy(state.items.filter((i) => i.archived === (inv.show === "archived") && (inv.show !== "low" || stockTag(i)) && (inv.show !== "held" || i.held.length)
+    && (!inv.cat || i.category === inv.cat) && matches(`${i.stock_no} ${i.name} ${i.location} ${i.category} ${i.held.map((x) => x.job_no).join(" ")}`, inv.q)), inv);
 }
 function drawInv() {
   const rows = invRows();
-  $("#t").innerHTML = rows.length ? `<table><thead><tr>${th(inv, "stock_no", "Stock #")}${th(inv, "name", "Part")}${th(inv, "category", "Category")}${th(inv, "location", "Bin")}${th(inv, "qty", "On hand", 1)}${th(inv, "min_qty", "Low at", 1)}<th></th></tr></thead><tbody>
+  $("#t").innerHTML = rows.length ? `<table><thead><tr>${th(inv, "stock_no", "Stock #")}${th(inv, "name", "Part")}${th(inv, "category", "Category")}${th(inv, "location", "Bin")}${th(inv, "qty", "In stock", 1)}${th(inv, "min_qty", "Low at", 1)}<th></th></tr></thead><tbody>
     ${rows.map((i) => `<tr data-id="${i.id}"><td><b>${h(i.stock_no)}</b>${sample(i)}</td><td>${h(i.name)}</td><td>${h(i.category)}</td><td class="nw" data-l="Bin">${h(i.location) || "none"}</td>
-      <td class="num big"><b>${fmt(i.qty)}</b> ${h(i.unit)} ${stockTag(i)}</td><td class="num" data-l="Low at">${fmt(i.min_qty)}</td>
-      <td class="acts">${i.archived ? '<button class="btn line small" data-do="item-restore">Restore</button>' : '<button class="btn line small" data-do="item-adjust">Update stock</button><button class="btn line small" data-do="item-edit">Edit</button>'}<button class="btn line small" data-do="item-history">History</button></td></tr>`).join("")}</tbody></table>`
+      <td class="num big"><b>${fmt(i.qty)}</b> ${h(i.unit)} ${stockTag(i)}${i.held.length ? `<br><span class="tag quiet">+${fmt(heldQty(i))} for jobs</span>` : ""}</td><td class="num" data-l="Low at">${fmt(i.min_qty)}</td>
+      <td class="acts">${i.archived ? '<button class="btn line small" data-do="item-restore">Restore</button>' : '<button class="btn line small" data-do="item-adjust">Update</button><button class="btn line small" data-do="item-move">Move</button><button class="btn line small" data-do="item-edit">Edit</button>'}<button class="btn line small" data-do="item-history">History</button></td></tr>`).join("")}</tbody></table>`
     : `<p class="empty">${state.items.length ? "No parts match these filters." : "No parts yet. Add one, or import a CSV."}</p>`;
 }
 
@@ -113,31 +115,54 @@ function itemDialog(i) {
     <div class="two"><label class="field">Stock #<input name="stock_no" maxlength="40" required value="${h(i?.stock_no)}"></label><label class="field">Bin<input name="location" maxlength="40" value="${h(i?.location)}"></label></div>
     <label class="field">Part name<input name="name" maxlength="160" required value="${h(i?.name)}"></label>
     <div class="two"><label class="field">Category<input name="category" maxlength="60" list="cats" value="${h(i?.category)}"><datalist id="cats">${cats.map((c) => `<option>${h(c)}</option>`).join("")}</datalist></label><label class="field">Unit <small>ea, ft, box</small><input name="unit" maxlength="12" value="${h(i?.unit ?? "ea")}"></label></div>
-    <div class="two">${i ? "" : '<label class="field">Quantity on hand<input name="qty" type="number" min="0" max="9999999" step="1" value="0"></label>'}<label class="field">Mark low at<input name="min" type="number" min="0" max="9999999" step="1" value="${i?.min_qty ?? 0}"></label></div>`,
+    <div class="two">${i ? "" : '<label class="field">Quantity on the shelf<input name="qty" type="number" min="0" max="9999999" step="1" value="0"></label>'}<label class="field">Mark low at<input name="min" type="number" min="0" max="9999999" step="1" value="${i?.min_qty ?? 0}"></label></div>
+    ${i ? "" : `<label class="field">Belongs to<select name="job">${owners(null, "")}</select></label>`}`,
   i ? "Save part" : "Add part", async (f) => {
-    await call("admin_save_item", { p_id: i?.id ?? null, p_stock_no: f.stock_no.value, p_name: f.name.value, p_category: f.category.value, p_location: f.location.value, p_unit: f.unit.value, p_min: Number(f.min.value), p_qty: Number(f.qty?.value ?? 0) });
+    await call("admin_save_item", { p_id: i?.id ?? null, p_stock_no: f.stock_no.value, p_name: f.name.value, p_category: f.category.value, p_location: f.location.value, p_unit: f.unit.value, p_min: Number(f.min.value), p_qty: Number(f.qty?.value ?? 0), p_job: f.job?.value || null });
     toast(i ? "Part saved." : "Part added.");
   }, i && { label: "Remove part", run: async () => {
-    if (!confirm(`Remove ${i.name} from the list?${i.qty ? ` It still shows ${fmt(i.qty)} ${i.unit} on hand.` : ""} Its history is kept, and you can restore it.`)) return false;
+    if (!confirm(`Remove ${i.name} from the list?${i.qty + heldQty(i) ? ` It still shows ${fmt(i.qty + heldQty(i))} ${i.unit} on the shelf.` : ""} Its history is kept, and you can restore it.`)) return false;
     toast(await call("admin_remove_item", { p_item: i.id }) === "archived" ? "Part removed. Find it under Removed parts." : "Part deleted.");
   } });
 }
 
+// Choices for whose material it is. Jobs already holding this part come first, with their count.
+const has = (i, job) => !i ? 0 : job ? i.held.find((x) => x.job_id === job)?.qty ?? 0 : i.qty;
+function owners(i, sel, onlyHeld) {
+  const mine = i?.held ?? [], rest = onlyHeld ? [] : openJobs().filter((j) => !mine.some((x) => x.job_id === j.id));
+  return opts([["", i ? `General stock (${fmt(i.qty)})` : "General stock"], ...mine.map((x) => [x.job_id, `Job ${x.job_no} ${x.name} (${fmt(x.qty)})`]), ...rest.map((j) => [j.id, `Job ${j.job_no} ${j.name}`])], sel);
+}
+
 function adjustDialog(i) {
-  dialog(`<h2>Update stock</h2><p>${h(i.name)}<br><b class="num">${fmt(i.qty)} ${h(i.unit)}</b> on hand now</p>
-    <label class="field">What happened<select name="kind">${opts([["receive", "Received new stock"], ["count", "Counted the shelf"], ["remove", "Took out of stock (damaged, lost, sold)"]], "receive")}</select></label>
+  dialog(`<h2>Update stock</h2><p>${h(i.name)}<br><b class="num">${fmt(i.qty)} ${h(i.unit)}</b> in stock${i.held.length ? `, <b class="num">${fmt(heldQty(i))}</b> held for jobs` : ""}</p>
+    <label class="field">What happened<select name="kind">${opts([["receive", "Received material"], ["count", "Counted the shelf"], ["remove", "Took out (damaged, lost, sold)"]], "receive")}</select></label>
+    <label class="field">Belongs to<select name="job">${owners(i, "")}</select></label>
     <label class="field"><span id="ql">Quantity received</span><input name="qty" type="number" min="0" max="9999999" step="1" required inputmode="numeric"></label>
     <p id="after" class="muted num"></p><label class="field">Note <small>optional, such as a PO number</small><input name="note" maxlength="300"></label>`,
-  "Update stock", async (f) => {
-    const n = await call("admin_adjust", { p_item: i.id, p_kind: f.kind.value, p_qty: Number(f.qty.value), p_note: f.note.value });
-    toast(`${fmt(n)} ${i.unit} on hand now.`);
+  "Save", async (f) => {
+    const n = await call("admin_adjust", { p_item: i.id, p_kind: f.kind.value, p_qty: Number(f.qty.value), p_note: f.note.value, p_job: f.job.value || null });
+    toast(`${fmt(n)} ${i.unit} ${f.job.value ? "held for that job" : "in stock"} now.`);
   });
   const f = $("dialog form");
   f.oninput = () => {
-    const k = f.kind.value, q = Number(f.qty.value);
+    const k = f.kind.value, q = Number(f.qty.value), now = has(i, f.job.value);
     $("#ql").textContent = { receive: "Quantity received", count: "Quantity on the shelf", remove: "Quantity taken out" }[k];
-    $("#after").textContent = f.qty.value === "" ? "" : `New quantity: ${fmt(k === "count" ? q : k === "receive" ? i.qty + q : i.qty - q)} ${i.unit}`;
+    $("#after").textContent = f.qty.value === "" ? "" : `New quantity ${f.job.value ? "for this job" : "in stock"}: ${fmt(k === "count" ? q : k === "receive" ? now + q : now - q)} ${i.unit}`;
   };
+}
+
+function moveDialog(i, from) {
+  from ??= i.qty ? "" : i.held[0]?.job_id ?? "";
+  dialog(`<h2>Move material</h2><p>${h(i.name)}</p>
+    <label class="field">From<select name="from">${owners(i, from, true)}</select></label>
+    <label class="field">To<select name="to">${owners(i, from ? "" : i.held[0]?.job_id ?? openJobs()[0]?.id ?? "")}</select></label>
+    <label class="field">Quantity<input name="qty" type="number" min="1" max="${has(i, from)}" step="1" required inputmode="numeric" value="${from ? has(i, from) : ""}"></label>
+    <label class="field">Note <small>optional</small><input name="note" maxlength="300"></label>`, "Move", async (f) => {
+    await call("admin_move", { p_item: i.id, p_from: f.from.value || null, p_to: f.to.value || null, p_qty: Number(f.qty.value), p_note: f.note.value });
+    toast(f.to.value ? "Moved to the job." : "Moved to general stock.");
+  });
+  const f = $("dialog form");
+  f.from.onchange = () => { f.qty.max = has(i, f.from.value); if (f.from.value) { f.to.value = ""; f.qty.value = f.qty.max; } };
 }
 
 // --- Jobs -------------------------------------------------------------------
@@ -147,11 +172,12 @@ function jobsTab() {
     <select aria-label="Show" data-f="show">${opts([["open", "Open jobs"], ["closed", "Closed jobs"], ["all", "All jobs"]], jobs.show)}</select>${sortPick(jobs, { job_no: "Job #", name: "Name", last_at: "Last activity" })}</div><div id="t"></div>`);
   wire(jobs, drawJobs); drawJobs();
 }
+const heldFor = (job) => state.items.filter((i) => i.held.some((x) => x.job_id === job)).sort((a, b) => natural(a.stock_no, b.stock_no));
 function drawJobs() {
   const rows = sortBy(state.jobs.filter((j) => (jobs.show === "all" || j.open === (jobs.show === "open")) && matches(`${j.job_no} ${j.name}`, jobs.q)), jobs);
-  $("#t").innerHTML = rows.length ? `<table><thead><tr>${th(jobs, "job_no", "Job #")}${th(jobs, "name", "Name")}${th(jobs, "last_at", "Last activity")}<th></th></tr></thead><tbody>
-    ${rows.map((j) => `<tr data-id="${j.id}"><td><b>${h(j.job_no)}</b>${sample(j)}${j.open ? "" : ' <span class="tag quiet">Closed</span>'}</td><td>${h(j.name)}</td><td>${h(when(j.last_at)) || '<span class="muted">No parts yet</span>'}</td>
-      <td class="acts"><button class="btn line small" data-do="job-parts">Parts used</button><button class="btn line small" data-do="job-edit">Edit</button></td></tr>`).join("")}</tbody></table>`
+  $("#t").innerHTML = rows.length ? `<table><thead><tr>${th(jobs, "job_no", "Job #")}${th(jobs, "name", "Name")}<th class="num">Held parts</th>${th(jobs, "last_at", "Last activity")}<th></th></tr></thead><tbody>
+    ${rows.map((j) => `<tr data-id="${j.id}"><td><b>${h(j.job_no)}</b>${sample(j)}${j.open ? "" : ' <span class="tag quiet">Closed</span>'}</td><td>${h(j.name)}</td><td class="num" data-l="Held parts">${fmt(heldFor(j.id).length)}</td><td>${h(when(j.last_at)) || '<span class="muted">Nothing used yet</span>'}</td>
+      <td class="acts"><button class="btn line small" data-do="job-parts">Parts</button><button class="btn line small" data-do="job-edit">Edit</button></td></tr>`).join("")}</tbody></table>`
     : `<p class="empty">${state.jobs.length ? "No jobs match these filters." : "No jobs yet. Technicians need at least one open job to check parts out."}</p>`;
 }
 function jobDialog(j) {
@@ -162,16 +188,27 @@ function jobDialog(j) {
     await call("admin_save_job", { p_id: j?.id ?? null, p_job_no: f.job_no.value, p_name: f.name.value, p_open: f.open ? f.open.value === "yes" : true });
     toast(j ? "Job saved." : "Job added.");
   }, j && { label: "Remove job", run: async () => {
-    if (!confirm(`Remove job ${j.job_no}? If parts were logged to it, it is closed instead so the record stays.`)) return false;
+    if (!confirm(`Remove job ${j.job_no}? If parts were logged to it, it is closed instead so the record stays.${heldFor(j.id).length ? " It still has material on the shelf, which stays under this job until you move it to stock." : ""}`)) return false;
     toast(await call("admin_remove_job", { p_id: j.id }) === "closed" ? "Job closed. Its history is kept." : "Job deleted.");
   } });
 }
 async function jobParts(j) {
-  const rows = await call("admin_job_items", { p_job: j.id });
-  info(`<h2>Job ${h(j.job_no)}</h2><p>${h(j.name)}</p>${rows.length ? `<ul class="lines">${rows.map((r) => `<li><span>${h(r.name)}<br><span class="muted">${h(r.stock_no)}, ${h(r.who)}</span></span><span class="num">${fmt(r.qty)} ${h(r.unit)}</span></li>`).join("")}</ul><p class="muted">Quantities are parts taken minus parts returned.</p>` : '<p class="empty">No parts have been logged to this job.</p>'}`,
-    `${rows.length ? '<button class="btn" id="exp">Export CSV</button>' : ""}<button class="btn line" id="full">See every entry</button>`);
-  if ($("#exp")) $("#exp").onclick = () => download(`job-${j.job_no}-parts.csv`, ["Job #", "Job", "Stock #", "Part", "Quantity", "Unit", "Technicians", "Last activity"], rows.map((r) => [j.job_no, j.name, r.stock_no, r.name, r.qty, r.unit, r.who, when(r.last_at)]));
-  $("#full").onclick = () => { $("dialog").close(); openHistory({ job: j.id }); };
+  const rows = await call("admin_job_items", { p_job: j.id }), mine = heldFor(j.id);
+  info(`<h2>Job ${h(j.job_no)}</h2><p>${h(j.name)}</p>
+    <h3>On the shelf for this job</h3>${mine.length ? `<ul class="lines">${mine.map((i) => `<li><span>${h(i.name)}<br><span class="muted">${h(i.stock_no)}${i.location ? ", bin " + h(i.location) : ""}</span></span><span class="num">${fmt(has(i, j.id))} ${h(i.unit)}<br><button class="link" data-mv="${i.id}">Move</button></span></li>`).join("")}</ul>
+    <button class="btn line small" id="release" style="justify-self:start">Move all to stock</button>` : '<p class="muted">Nothing is being held for this job.</p>'}
+    <h3>Used on this job</h3>${rows.length ? `<ul class="lines">${rows.map((r) => `<li><span>${h(r.name)}<br><span class="muted">${h(r.stock_no)}, ${h(r.who)}</span></span><span class="num">${fmt(r.qty)} ${h(r.unit)}</span></li>`).join("")}</ul><p class="muted">Quantities are parts taken minus parts returned.</p>` : '<p class="muted">No parts have been taken for this job.</p>'}`,
+    `${rows.length + mine.length ? '<button class="btn" id="exp">Export CSV</button>' : ""}<button class="btn line" id="full">See every entry</button>`);
+  const d = $("dialog");
+  if ($("#exp")) $("#exp").onclick = () => download(`job-${j.job_no}-parts.csv`, ["Job #", "Job", "Status", "Stock #", "Part", "Quantity", "Unit", "Technicians", "Last activity"],
+    [...mine.map((i) => [j.job_no, j.name, "On the shelf", i.stock_no, i.name, has(i, j.id), i.unit, "", ""]), ...rows.map((r) => [j.job_no, j.name, "Used", r.stock_no, r.name, r.qty, r.unit, r.who, when(r.last_at)])]);
+  $("#full").onclick = () => { d.close(); openHistory({ job: j.id }); };
+  d.querySelectorAll("[data-mv]").forEach((b) => { b.onclick = () => { d.close(); moveDialog(find("items", b.dataset.mv), j.id); }; });
+  if ($("#release")) $("#release").onclick = async (e) => {
+    if (!confirm(`Move everything held for job ${j.job_no} into general stock?`)) return;
+    e.target.disabled = true;
+    try { await call("admin_release_job", { p_job: j.id }); d.close(); await refresh(); toast("Job material moved to general stock."); } catch (err) { e.target.disabled = false; toast(err.message); }
+  };
 }
 
 // --- Technicians ------------------------------------------------------------
@@ -208,6 +245,12 @@ function historyTab() {
     ${sortPick(hist, { time: "Time", stock: "Stock #", job: "Job #", who: "Who" })}<button class="link" data-do="hist-clear">Clear filters</button></div><div id="t"><p class="empty">Loading…</p></div>`);
   wire(hist, () => loadHist(0)); loadHist(0);
 }
+// Where the parts went, and whose material they were.
+const where = (m) => {
+  const own = m.held_no ? `job ${h(m.held_no)}` : "stock";
+  if (m.job_no) return `<b>${h(m.job_no)}</b><br>${h(m.job)}${m.held_no ? `<br><span class="muted">${m.kind === "take" ? "From" : "Back to"} ${own} material</span>` : ""}`;
+  return m.kind === "move" ? `${m.delta < 0 ? "Out of" : "Into"} ${own}` : m.held_no ? `<b>${h(m.held_no)}</b><br>${h(m.held)}` : "Stock";
+};
 const histArgs = (limit, offset) => {
   const day = (d, add) => { if (!d) return null; const [y, m, n] = d.split("-").map(Number); return new Date(y, m - 1, n + add).toISOString(); };
   return { p_kind: hist.kind || null, p_tech: hist.tech || null, p_job: hist.job || null, p_item: hist.item || null, p_from: day(hist.from, 0), p_to: day(hist.to, 1), p_sort: hist.sort, p_desc: hist.desc, p_limit: limit, p_offset: offset };
@@ -220,7 +263,7 @@ async function loadHist(offset) {
   histRows = offset ? histRows.concat(r.rows) : r.rows;
   $("#t").innerHTML = histRows.length ? `<table><thead><tr>${th(hist, "time", "When")}${th(hist, "who", "Who")}<th>Action</th>${th(hist, "stock", "Stock #")}<th>Part</th><th class="num">Qty</th>${th(hist, "job", "Job")}<th></th></tr></thead><tbody>
     ${histRows.map((m) => `<tr data-id="${m.id}"><td>${h(when(m.created_at)).replace(/, (?=\d+:)/, '<br><span class="muted nw">')}</span></td><td><b>${h(m.who)}</b></td><td>${KIND[m.kind]}${m.note ? `<br><span class="muted">${h(m.note)}</span>` : ""}</td><td class="nw">${h(m.stock_no)}</td><td>${h(m.item)}</td>
-      <td class="num big"><b>${signed(m.delta)}</b> ${h(m.unit)}</td><td>${m.job_no ? `<b>${h(m.job_no)}</b><br>${h(m.job)}` : ""}</td>
+      <td class="num big"><b>${signed(m.delta)}</b> ${h(m.unit)}</td><td>${where(m)}</td>
       <td class="acts">${m.reversed ? '<span class="tag quiet">Undone</span>' : (m.kind === "take" || m.kind === "return") && !m.reverses_id ? '<button class="btn line small" data-do="hist-undo">Undo</button>' : ""}</td></tr>`).join("")}</tbody></table>
     <div class="row" style="margin-top:1rem"><span class="muted">Showing ${fmt(histRows.length)} of ${fmt(r.total)}</span>${histRows.length < r.total ? '<button class="btn line small" data-do="hist-more">Show more</button>' : ""}</div>` : '<p class="empty">No entries match these filters.</p>';
 }
@@ -284,12 +327,12 @@ function parseCsv(text) {
   rows.at(-1).push(cur);
   return rows.filter((r) => r.some((c) => c.trim()));
 }
-const ITEM_COLS = { stock_no: ["stock #", "stock", "stock no", "stock number", "part number", "part #", "sku"], name: ["part", "name", "part name", "description"], category: ["category", "type"], location: ["bin", "location", "shelf"], unit: ["unit", "uom"], qty: ["on hand", "qty", "quantity"], min_qty: ["low at", "min", "minimum", "min qty"] };
+const ITEM_COLS = { stock_no: ["stock #", "stock", "stock no", "stock number", "part number", "part #", "sku"], name: ["part", "name", "part name", "description"], category: ["category", "type"], location: ["bin", "location", "shelf"], unit: ["unit", "uom"], qty: ["in stock", "on hand", "qty", "quantity"], min_qty: ["low at", "min", "minimum", "min qty"] };
 const JOB_COLS = { job_no: ["job #", "job", "job no", "job number"], name: ["name", "job name", "project"] };
 function importDialog(what) {
   const cols = what === "item" ? ITEM_COLS : JOB_COLS;
-  dialog(`<h2>Import ${what === "item" ? "parts" : "jobs"}</h2><p>${what === "item" ? "The first row needs these column names: <b>Stock #, Part</b>. Optional: Category, Bin, On hand, Unit, Low at." : "The first row needs these column names: <b>Job #, Name</b>."}</p>
-    <p>${what === "item" ? "A stock number already in the list is updated, and its quantity is set to the file's number." : "A job number already in the list gets the new name."}</p>
+  dialog(`<h2>Import ${what === "item" ? "parts" : "jobs"}</h2><p>${what === "item" ? "The first row needs these column names: <b>Stock #, Part</b>. Optional: Category, Bin, In stock, Unit, Low at." : "The first row needs these column names: <b>Job #, Name</b>."}</p>
+    <p>${what === "item" ? "A stock number already in the list is updated, and its general stock is set to the file's number. Material held for jobs is not changed." : "A job number already in the list gets the new name."}</p>
     <label class="field">CSV file<input type="file" name="file" accept=".csv,text/csv" required></label>`, "Import", async (f) => {
     const [head, ...rows] = parseCsv(await f.file.files[0].text());
     const names = (head || []).map((c) => c.trim().toLowerCase());
@@ -320,17 +363,17 @@ function wire(s, draw) {
 }
 
 const actions = {
-  "item-new": () => itemDialog(), "item-edit": (id) => itemDialog(find("items", id)), "item-adjust": (id) => adjustDialog(find("items", id)),
+  "item-new": () => itemDialog(), "item-edit": (id) => itemDialog(find("items", id)), "item-adjust": (id) => adjustDialog(find("items", id)), "item-move": (id) => moveDialog(find("items", id)),
   "item-history": (id) => openHistory({ item: id }), "item-import": () => importDialog("item"),
   "item-restore": async (id) => { await call("admin_restore_item", { p_item: id }); toast("Part restored."); await refresh(); },
-  "item-export": () => download("es2-stock.csv", ["Stock #", "Part", "Category", "Bin", "On hand", "Unit", "Low at"], invRows().map((i) => [i.stock_no, i.name, i.category, i.location, i.qty, i.unit, i.min_qty])),
+  "item-export": () => download("es2-stock.csv", ["Stock #", "Part", "Category", "Bin", "In stock", "Unit", "Low at", "Held for jobs"], invRows().map((i) => [i.stock_no, i.name, i.category, i.location, i.qty, i.unit, i.min_qty, heldQty(i)])),
   "job-new": () => jobDialog(), "job-edit": (id) => jobDialog(find("jobs", id)), "job-parts": (id) => jobParts(find("jobs", id)), "job-import": () => importDialog("job"),
   "tech-new": () => techDialog(), "tech-edit": (id) => techDialog(find("techs", id)), "tech-history": (id) => openHistory({ tech: id }),
   "hist-more": () => loadHist(histRows.length), "hist-clear": () => openHistory({}),
   "hist-undo": async (id) => { const m = histRows.find((x) => String(x.id) === id); if (!confirm(`Undo this entry? ${m.who}, ${fmt(Math.abs(m.delta))} ${m.unit} of ${m.item}. The stock count changes back, and both entries stay in the history.`)) return; await call("admin_reverse", { p_movement: m.id }); toast("Entry undone."); await refresh(); },
   "hist-export": async () => {
     const r = await call("admin_history", histArgs(10000, 0));
-    download("es2-stock-history.csv", ["When", "Who", "Action", "Stock #", "Part", "Change", "Unit", "On hand after", "Job #", "Job", "Note"], r.rows.map((m) => [when(m.created_at), m.who, KIND[m.kind], m.stock_no, m.item, m.delta, m.unit, m.qty_after, m.job_no, m.job, m.note]));
+    download("es2-stock-history.csv", ["When", "Who", "Action", "Stock #", "Part", "Change", "Unit", "On hand after", "Used on job #", "Job", "Material of", "Note"], r.rows.map((m) => [when(m.created_at), m.who, KIND[m.kind], m.stock_no, m.item, m.delta, m.unit, m.qty_after, m.job_no, m.job, m.held_no ? "Job " + m.held_no : "Stock", m.note]));
     if (r.total > 10000) toast("Exported the first 10,000 entries. Narrow the dates to get the rest.");
   },
   "chip-copy": async () => { try { await navigator.clipboard.writeText(chipLink()); toast("Address copied."); } catch { toast("Could not copy. Press and hold the address instead."); } },

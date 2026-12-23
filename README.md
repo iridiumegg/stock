@@ -51,8 +51,10 @@ iPhone XS and newer read the chip with no app. Android needs NFC turned on. On m
 
 - **Free plan pausing:** Supabase pauses free projects after about a week of low activity. You restore it from the Supabase dashboard. The paid plan does not pause.
 - **Backups:** the free plan has no daily backups. Use **Export CSV** on Inventory and History regularly.
-- **Stock cannot go below zero.** If the shelf has more than the app says, use **Update stock > Counted the shelf**.
-- **Returns are capped** at what that job took out. Leftovers from before the app go in through **Update stock > Received new stock**.
+- **Stock and job material:** everything on the shelf is general stock or held for a job. Admins choose which under **Update > Received material**, and use **Move** to shift it between the two. At close-out, **Jobs > Parts > Move all to stock** clears what is left. Technicians can take from either; the history shows whose material it was.
+- **Returns** go back to the stock or job the parts came from.
+- **Stock cannot go below zero.** If the shelf has more than the app says, use **Update > Counted the shelf**.
+- **Returns are capped** at what that job took out. Leftovers from before the app go in through **Update > Received material**.
 - **History is permanent.** Undo adds a second entry; it never erases the first. Parts, jobs and people with history are hidden or turned off instead of deleted. Clearing sample data is the one exception.
 - **PINs:** five wrong tries lock a name for 15 minutes, and longer each time after. Resetting the PIN unlocks it and signs that person out of every phone.
 - **Phones stay signed in for up to 90 days.** iPhones may clear this sooner if the app is not used for a week. The person taps the chip and enters the PIN again.
@@ -61,7 +63,7 @@ iPhone XS and newer read the chip with no app. Android needs NFC turned on. On m
 
 ## CSV import
 
-Parts need the columns `Stock #` and `Part`. Optional: `Category`, `Bin`, `On hand`, `Unit`, `Low at`. Jobs need `Job #` and `Name`. If any row has a problem, nothing is imported and the message names the row.
+Parts need the columns `Stock #` and `Part`. Optional: `Category`, `Bin`, `In stock`, `Unit`, `Low at`. Jobs need `Job #` and `Name`. If any row has a problem, nothing is imported and the message names the row.
 
 ## Files
 
