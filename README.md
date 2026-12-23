@@ -34,7 +34,7 @@ For this copy, the database (Supabase project `es2-stockroom`), sample data and 
 
 1. Put these files at the top level of a GitHub repository. On GitHub's free plan the repository must be public.
 2. Go to **Settings > Pages**, choose **Deploy from a branch**, then `main` and `/ (root)`.
-3. In Supabase, go to **Authentication > URL Configuration**. Set the Site URL to your `admin.html` address and add it to the redirect list. Password reset emails need this.
+3. In Supabase, go to **Authentication > URL Configuration**. Set the Site URL to your `admin.html` address and add it to the redirect list. Password reset emails need this, plus the email setup under Good to know.
 
 ### 5. Set up the room
 
@@ -54,6 +54,7 @@ iPhone XS and newer read the chip with no app. Android needs NFC turned on. On m
 - **History is permanent.** Undo adds a second entry; it never erases the first. Parts, jobs and people with history are hidden or turned off instead of deleted. Clearing sample data is the one exception.
 - **PINs:** five wrong tries lock a name for 15 minutes, and longer each time after. Resetting the PIN unlocks it and signs that person out of every phone.
 - **Phones stay signed in for up to 90 days.** iPhones may clear this sooner if the app is not used for a week. The person taps the chip and enters the PIN again.
+- **Password resets:** Supabase only emails members of your Supabase organization until you add your own mail server (Authentication > Emails > SMTP Settings). Without that, a forgotten admin password means deleting the user, adding them again and rerunning `set-admin.sql`. No stock data is lost.
 - **To change the admin,** add the new person under Authentication, then run `set-admin.sql` again.
 
 ## CSV import
