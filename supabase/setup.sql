@@ -296,7 +296,7 @@ language plpgsql stable security definer set search_path = stock, pg_temp as $$
 declare v_tech uuid := stock.tech_from_token(p_token);
 begin
   return (select coalesce(json_agg(x order by x.id desc), '[]') from (
-    select m.id, m.created_at, m.kind, m.delta, m.note, i.name as item, i.stock_no, i.unit, j.job_no, j.name as job, h.job_no as held_no
+    select m.id, m.created_at, m.kind, m.delta, m.note, m.reverses_id is not null as undo, i.name as item, i.stock_no, i.unit, j.job_no, j.name as job, h.job_no as held_no
       from movements m join items i on i.id = m.item_id left join jobs j on j.id = m.job_id left join jobs h on h.id = m.held_job_id
      where m.tech_id = v_tech order by m.id desc limit 60) x);
 end $$;
@@ -352,12 +352,25 @@ end $$;
 
 -- receive adds p_qty, remove subtracts it, count sets the shelf quantity to it.
 -- p_job picks that job's material; empty means general stock.
+-- p_batch is made when the window opens, so saving again after a dropped
+-- signal never counts twice.
 drop function if exists public.admin_adjust(uuid,text,integer,text);
-create or replace function public.admin_adjust(p_item uuid, p_kind text, p_qty integer, p_note text, p_job uuid default null) returns integer
+drop function if exists public.admin_adjust(uuid,text,integer,text,uuid);
+create or replace function public.admin_adjust(p_item uuid, p_kind text, p_qty integer, p_note text, p_job uuid default null,
+  p_batch uuid default null) returns integer
 language plpgsql security definer set search_path = stock, pg_temp as $$
-declare v_now integer; v_delta integer;
+declare v_now integer; v_delta integer; m movements;
 begin
   perform stock.require_admin();
+  if p_batch is not null then
+    perform pg_advisory_xact_lock(hashtextextended(p_batch::text, 0));
+    select * into m from movements where batch_id = p_batch limit 1;
+    if found then
+      if m.item_id = p_item and m.kind = p_kind and m.held_job_id is not distinct from p_job
+         and p_qty = (case p_kind when 'count' then m.qty_after else abs(m.delta) end) then return m.qty_after; end if;
+      raise exception 'Your first try was already saved. Close this window and check the count before changing it.';
+    end if;
+  end if;
   if p_qty is null or p_qty < 0 or (p_qty = 0 and p_kind <> 'count') then raise exception 'Enter a quantity.'; end if;
   select qty into v_now from items where id = p_item for update;
   if not found then raise exception 'That part no longer exists.'; end if;
@@ -366,15 +379,25 @@ begin
   end if;
   v_delta := case p_kind when 'receive' then p_qty when 'remove' then -p_qty when 'count' then p_qty - v_now end;
   if v_delta is null then raise exception 'Unknown stock change.'; end if;
-  return stock.move(p_item, p_kind, v_delta, gen_random_uuid(), null, null, p_note, null, p_job);
+  return stock.move(p_item, p_kind, v_delta, coalesce(p_batch, gen_random_uuid()), null, null, p_note, null, p_job);
 end $$;
 
 -- Moves material on the shelf between general stock (empty) and jobs.
-create or replace function public.admin_move(p_item uuid, p_from uuid, p_to uuid, p_qty integer, p_note text default '') returns void
+drop function if exists public.admin_move(uuid,uuid,uuid,integer,text);
+create or replace function public.admin_move(p_item uuid, p_from uuid, p_to uuid, p_qty integer, p_note text default '',
+  p_batch uuid default null) returns void
 language plpgsql security definer set search_path = stock, pg_temp as $$
-declare b uuid := gen_random_uuid();
+declare b uuid := coalesce(p_batch, gen_random_uuid());
 begin
   perform stock.require_admin();
+  perform pg_advisory_xact_lock(hashtextextended(b::text, 0));
+  if exists (select 1 from movements where batch_id = b) then
+    if exists (select 1 from movements where batch_id = b and kind = 'move' and item_id = p_item and delta = -p_qty and held_job_id is not distinct from p_from)
+       and exists (select 1 from movements where batch_id = b and kind = 'move' and item_id = p_item and delta = p_qty and held_job_id is not distinct from p_to) then
+      return;
+    end if;
+    raise exception 'Your first try was already saved. Close this window and check the counts before changing it.';
+  end if;
   if p_qty is null or p_qty < 1 then raise exception 'Enter a quantity.'; end if;
   if p_from is not distinct from p_to then raise exception 'Choose two different places.'; end if;
   perform stock.move(p_item, 'move', -p_qty, b, null, null, p_note, null, p_from);
@@ -479,7 +502,7 @@ begin
   return (
     with hit as (
       select m.id, m.created_at, m.kind, m.delta, m.qty_after, m.note, m.reverses_id,
-             i.stock_no, i.name as item, i.unit, j.job_no, j.name as job, coalesce(t.name, nullif(m.by_admin, ''), 'Admin') as who,
+             i.stock_no, i.name as item, i.unit, j.job_no, j.name as job, coalesce(nullif(m.by_admin, ''), t.name, 'Admin') as who,
              h.job_no as held_no, h.name as held
         from movements m join items i on i.id = m.item_id
         left join jobs j on j.id = m.job_id left join jobs h on h.id = m.held_job_id left join techs t on t.id = m.tech_id
@@ -524,6 +547,17 @@ begin
   select * into m from movements where id = p_movement;
   if not found or m.kind not in ('take','return') or m.reverses_id is not null then
     raise exception 'Only a take or return can be undone.';
+  end if;
+  if m.kind = 'take' then
+    -- Undoing a take that was already returned would invent parts.
+    perform 1 from items where id = m.item_id for update;
+    if exists (select 1 from movements where reverses_id = m.id) then
+      raise exception 'That entry was already undone.';
+    end if;
+    if (select coalesce(-sum(delta), 0) from movements where item_id = m.item_id and job_id = m.job_id
+          and held_job_id is not distinct from m.held_job_id) < -m.delta then
+      raise exception 'Some of these parts were already returned, so this cannot be undone. Undo the return first.';
+    end if;
   end if;
   perform stock.move(m.item_id, case m.kind when 'take' then 'return' else 'take' end, -m.delta,
     gen_random_uuid(), m.job_id, m.tech_id, (select name from admin where user_id = auth.uid()) || ' undid entry ' || m.id, m.id, m.held_job_id);

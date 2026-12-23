@@ -1,4 +1,4 @@
-import { configured, makeClient, rpc, h, $, fmt, when, natural, matches, stockTag, toast, setupNeeded } from "./common.js?v=2";
+import { configured, makeClient, rpc, h, $, fmt, when, natural, matches, stockTag, toast, setupNeeded } from "./common.js?v=3";
 
 const app = $("#app");
 const db = configured ? makeClient(true) : null;
@@ -134,13 +134,14 @@ function owners(i, sel, onlyHeld) {
 }
 
 function adjustDialog(i) {
+  const batch = crypto.randomUUID();    // same on every retry, so it counts once
   dialog(`<h2>Update stock</h2><p>${h(i.name)}<br><b class="num">${fmt(i.qty)} ${h(i.unit)}</b> in stock${i.held.length ? `, <b class="num">${fmt(heldQty(i))}</b> held for jobs` : ""}</p>
     <label class="field">What happened<select name="kind">${opts([["receive", "Received material"], ["count", "Counted the shelf"], ["remove", "Took out (damaged, lost, sold)"]], "receive")}</select></label>
     <label class="field">Belongs to<select name="job">${owners(i, "")}</select></label>
     <label class="field"><span id="ql">Quantity received</span><input name="qty" type="number" min="0" max="9999999" step="1" required inputmode="numeric"></label>
     <p id="after" class="muted num"></p><label class="field">Note <small>optional, such as a PO number</small><input name="note" maxlength="300"></label>`,
   "Save", async (f) => {
-    const n = await call("admin_adjust", { p_item: i.id, p_kind: f.kind.value, p_qty: Number(f.qty.value), p_note: f.note.value, p_job: f.job.value || null });
+    const n = await call("admin_adjust", { p_item: i.id, p_kind: f.kind.value, p_qty: Number(f.qty.value), p_note: f.note.value, p_job: f.job.value || null, p_batch: batch });
     toast(`${fmt(n)} ${i.unit} ${f.job.value ? "held for that job" : "in stock"} now.`);
   });
   const f = $("dialog form");
@@ -152,17 +153,18 @@ function adjustDialog(i) {
 }
 
 function moveDialog(i, from) {
+  const batch = crypto.randomUUID();
   from ??= i.qty ? "" : i.held[0]?.job_id ?? "";
   dialog(`<h2>Move material</h2><p>${h(i.name)}</p>
     <label class="field">From<select name="from">${owners(i, from, true)}</select></label>
     <label class="field">To<select name="to">${owners(i, from ? "" : i.held[0]?.job_id ?? openJobs()[0]?.id ?? "")}</select></label>
     <label class="field">Quantity<input name="qty" type="number" min="1" max="${has(i, from)}" step="1" required inputmode="numeric" value="${from ? has(i, from) : ""}"></label>
     <label class="field">Note <small>optional</small><input name="note" maxlength="300"></label>`, "Move", async (f) => {
-    await call("admin_move", { p_item: i.id, p_from: f.from.value || null, p_to: f.to.value || null, p_qty: Number(f.qty.value), p_note: f.note.value });
+    await call("admin_move", { p_item: i.id, p_from: f.from.value || null, p_to: f.to.value || null, p_qty: Number(f.qty.value), p_note: f.note.value, p_batch: batch });
     toast(f.to.value ? "Moved to the job." : "Moved to general stock.");
   });
   const f = $("dialog form");
-  f.from.onchange = () => { f.qty.max = has(i, f.from.value); if (f.from.value) { f.to.value = ""; f.qty.value = f.qty.max; } };
+  f.from.onchange = () => { f.qty.max = has(i, f.from.value); if (f.from.value) { f.to.value = ""; f.qty.value = f.qty.max; } else if (!f.to.value) f.to.selectedIndex = 1; };
 }
 
 // --- Jobs -------------------------------------------------------------------
@@ -289,10 +291,14 @@ function open(html, big) {
 }
 function dialog(body, label, save, extra) {
   const d = open(`<form class="stack">${body}<p class="alert" role="alert" hidden></p><div class="row"><button class="btn">${label}</button><button type="button" class="btn line" data-x>Cancel</button>${extra ? `<button type="button" class="link" data-extra style="margin-left:auto">${extra.label}</button>` : ""}</div></form>`);
+  // A save that lost its reply may have worked, so closing must show fresh counts.
+  let unsure = false;
+  d.addEventListener("close", () => { if (unsure) refresh().catch(() => toast("Counts may be out of date. Refresh the page when you have a connection.")); });
   const run = async (fn) => {
     const btns = d.querySelectorAll("button"), a = $(".alert", d);
     btns.forEach((b) => { b.disabled = true; }); a.hidden = true;
-    try { if (await fn() !== false) { d.close(); await refresh(); return; } } catch (e) {
+    try { if (await fn() !== false) { unsure = false; d.close(); await refresh(); return; } } catch (e) {
+      unsure = true;
       if (!d.isConnected) toast(e.message); else { a.textContent = e.message; a.hidden = false; }
     }
     btns.forEach((b) => { b.disabled = false; });
