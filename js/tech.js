@@ -1,4 +1,4 @@
-import { configured, makeClient, rpc, h, $, fmt, when, matches, stockTag, store, toast, setupNeeded } from "./common.js?v=3";
+import { configured, makeClient, rpc, h, $, fmt, when, matches, stockTag, store, toast, setupNeeded } from "./common.js?v=4";
 
 const app = $("#app");
 const db = configured ? makeClient(false) : null;
@@ -165,16 +165,18 @@ function control(key) {
   return limit(key) > 0 ? `<button class="btn line small" data-step="1" aria-label="Add ${what}">Add</button>` : "";
 }
 
+// Material ordered for a job has no general stock to take from.
+const listed = (i) => cart.kind === "return" || !i.job_only || i.held.length > 0;
 const source = (i, key, qty, label) => `<div class="act" data-key="${key}"><span class="num"><b style="display:inline">${fmt(qty)}</b> ${h(i.unit)} ${label}</span><span class="ctl">${control(key)}</span></div>`;
 const picked = (id) => Object.keys(cart.lines).some((k) => k.startsWith(id));
 const binRow = (i) => `<div class="bin ${picked(i.id) ? "picked" : ""}" data-id="${i.id}">
   <div class="loc ${i.location ? "" : "none"}">${h(i.location || "No bin")}</div>
   <div class="body"><b>${h(i.name)}</b><span class="meta">${h(i.stock_no)}</span>
-  ${source(i, i.id, i.qty, "in stock " + stockTag(i))}
+  ${i.job_only && cart.kind === "take" ? "" : source(i, i.id, i.qty, i.job_only ? "in stock" : "in stock " + stockTag(i))}
   ${cart.kind === "take" ? i.held.map((x) => source(i, `${i.id}:${x.job_id}`, x.qty, `for job <b class="nw" style="display:inline-block">${h(x.job_no)}</b>`)).join("") : ""}</div></div>`;
 
 function listParts() {
-  const found = state.items.filter((i) => (!category || i.category === category)
+  const found = state.items.filter((i) => listed(i) && (!category || i.category === category)
     && matches(`${i.name} ${i.stock_no} ${i.location} ${i.category} ${i.held.map((x) => x.job_no + " " + x.name).join(" ")}`, query));
   $("#list").innerHTML = found.map(binRow).join("")
     || `<p class="empty">${state.items.length ? "No parts match. Try fewer words or another category." : "No parts have been added yet. Ask the admin to add them."}</p>`;

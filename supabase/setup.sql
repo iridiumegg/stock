@@ -102,6 +102,8 @@ alter table stock.movements add constraint movements_kind_check
   check (kind in ('take','return','receive','remove','count','move'));
 -- Name of the admin who made the change; empty when a technician did.
 alter table stock.movements add column if not exists by_admin text not null default '';
+-- Ordered for a job and never in general stock, so kept out of the inventory list.
+alter table stock.items add column if not exists job_only boolean not null default false;
 create index if not exists movements_item on stock.movements (item_id, id desc);
 create index if not exists movements_job on stock.movements (job_id, id desc);
 create index if not exists movements_tech on stock.movements (tech_id, id desc);
@@ -159,7 +161,7 @@ begin
   end if;
   if v_after > 10000000 then raise exception 'That quantity is too large.'; end if;
   if p_held is null then
-    update items set qty = v_after, updated_at = now() where id = p_item;
+    update items set qty = v_after, job_only = job_only and p_delta <= 0, updated_at = now() where id = p_item;
   else
     insert into job_stock values (p_item, p_held, v_after) on conflict (item_id, job_id) do update set qty = excluded.qty;
   end if;
@@ -230,7 +232,7 @@ begin
   return json_build_object(
     'name', (select name from techs where id = v_tech),
     'items', (select coalesce(json_agg(json_build_object('id', id, 'stock_no', stock_no, 'name', name,
-        'category', category, 'location', location, 'unit', unit, 'qty', qty, 'min_qty', min_qty, 'held', stock.held(id))
+        'category', category, 'location', location, 'unit', unit, 'qty', qty, 'min_qty', min_qty, 'job_only', job_only, 'held', stock.held(id))
         order by stock_no collate stock.natural_order), '[]') from items where not archived),
     'jobs', (select coalesce(json_agg(json_build_object('id', id, 'job_no', job_no, 'name', name)
         order by job_no collate stock.natural_order desc), '[]') from jobs where open),
@@ -312,7 +314,9 @@ begin
                or exists (select 1 from techs where is_sample),
     'items', (select coalesce(json_agg(to_jsonb(i) - 'created_at' || jsonb_build_object('held', stock.held(i.id))), '[]') from items i),
     'jobs', (select coalesce(json_agg(to_jsonb(j) || jsonb_build_object(
-        'units', coalesce(u.units, 0), 'last_at', u.last_at)), '[]')
+        'units', coalesce(u.units, 0), 'last_at', u.last_at,
+        'parts', (select count(*) from (select item_id from job_stock where job_id = j.id and qty > 0 union
+                    select item_id from movements where job_id = j.id group by item_id having sum(delta) <> 0) p))), '[]')
         from jobs j left join (select job_id, -sum(delta) as units, max(created_at) as last_at
                                  from movements group by job_id) u on u.job_id = j.id),
     'techs', (select coalesce(json_agg(json_build_object('id', t.id, 'name', t.name, 'active', t.active,
@@ -347,7 +351,7 @@ begin
   end if;
   return v_id;
 exception when unique_violation then
-  raise exception 'Stock number % is already used, possibly by a removed part.', btrim(p_stock_no);
+  raise exception 'Stock number % is already used. Look under Ordered for jobs or Removed parts.', btrim(p_stock_no);
 end $$;
 
 -- receive adds p_qty, remove subtracts it, count sets the shelf quantity to it.
@@ -526,16 +530,96 @@ begin
         exists (select 1 from movements r where r.reverses_id = p.id)) order by n) from page p), '[]')));
 end $$;
 
+-- Material ordered for a job. Parts not on the list yet are added as job-only
+-- parts, which stay out of the inventory list. p_lines: [{"stock_no","name",
+-- "qty","unit"}]; a part number or a description is enough. p_sent = it went
+-- straight to the job; otherwise it is held in the stock room for the job.
+create or replace function public.admin_job_add(p_job uuid, p_lines jsonb, p_sent boolean, p_note text, p_batch uuid) returns integer
+language plpgsql security definer set search_path = stock, pg_temp as $$
+declare r jsonb; it items; v_no text; v_name text; v_unit text; v_found integer; n integer := 0;
+begin
+  perform stock.require_admin();
+  if p_batch is null then raise exception 'Refresh the page and try again.'; end if;
+  perform pg_advisory_xact_lock(hashtextextended(p_batch::text, 0));
+  if exists (select 1 from movements where batch_id = p_batch) then return 0; end if;
+  perform 1 from jobs where id = p_job for share;
+  if not found then raise exception 'That job no longer exists.'; end if;
+  if p_lines is null or jsonb_typeof(p_lines) <> 'array' or jsonb_array_length(p_lines) not between 1 and 200 then
+    raise exception 'Add at least one line.';
+  end if;
+  perform pg_advisory_xact_lock(hashtextextended('stock.job_add', 0));  -- one at a time, so a new part is not added twice
+  for r in select * from jsonb_array_elements(p_lines) loop
+    n := n + 1;
+    v_no := btrim(coalesce(r->>'stock_no','')); v_name := btrim(coalesce(r->>'name','')); v_unit := btrim(coalesce(r->>'unit',''));
+    if v_no = '' and v_name = '' then raise exception 'Line %: enter a part number or a description.', n; end if;
+    if coalesce(r->>'qty','') !~ '^[1-9][0-9]{0,6}$' then raise exception 'Line %: quantity must be a whole number above zero.', n; end if;
+    it := null;
+    if v_no <> '' then
+      select * into it from items where lower(stock_no) = lower(v_no);
+      if not found then
+        -- The inventory list often has the maker's part number as the name.
+        select count(*) into v_found from items where lower(name) = lower(v_no) and not archived;
+        if v_found > 1 then raise exception 'Line %: more than one part is called %. Use its stock number.', n, v_no; end if;
+        select * into it from items where lower(name) = lower(v_no) and not archived;
+      end if;
+    else
+      select * into it from items where job_only and not archived and lower(name) = lower(v_name) order by created_at limit 1;
+    end if;
+    if it.id is null then
+      if v_no = '' then
+        select 'JOB-' || lpad((coalesce(max(substring(stock_no from '^JOB-([0-9]{1,8})$')::int), 0) + 1)::text, 4, '0') into v_no from items;
+      end if;
+      insert into items (stock_no, name, unit, job_only) values (v_no, coalesce(nullif(v_name,''), v_no), coalesce(nullif(v_unit,''),'ea'), true) returning * into it;
+    else
+      if v_unit <> '' and lower(v_unit) <> lower(it.unit) then
+        raise exception 'Line %: % is counted in "%", not "%".', n, it.stock_no, it.unit, v_unit;
+      end if;
+      if it.archived then update items set archived = false, job_only = job_only or qty = 0 where id = it.id; end if;
+    end if;
+    perform stock.move(it.id, 'receive', (r->>'qty')::int, p_batch, null, null, p_note, null, p_job);
+    if coalesce(p_sent, true) then
+      perform stock.move(it.id, 'take', -(r->>'qty')::int, p_batch, p_job, null, p_note, null, p_job);
+    end if;
+  end loop;
+  return n;
+end $$;
+
+-- Takes job material back off the job. p_to: 'stock' = general stock,
+-- 'held' = stock room, still this job's, 'gone' = wrong entry or sent back.
+create or replace function public.admin_job_take_off(p_job uuid, p_item uuid, p_qty integer, p_to text, p_note text, p_batch uuid) returns void
+language plpgsql security definer set search_path = stock, pg_temp as $$
+declare v_own bigint;
+begin
+  perform stock.require_admin();
+  if p_batch is null then raise exception 'Refresh the page and try again.'; end if;
+  perform pg_advisory_xact_lock(hashtextextended(p_batch::text, 0));
+  if exists (select 1 from movements where batch_id = p_batch) then return; end if;
+  if p_to is null or p_to not in ('stock','held','gone') then raise exception 'Choose where it goes.'; end if;
+  if p_qty is null or p_qty < 1 then raise exception 'Enter a quantity.'; end if;
+  perform 1 from items where id = p_item for update;
+  select coalesce(-sum(delta), 0) into v_own from movements where item_id = p_item and job_id = p_job and held_job_id = p_job;
+  if p_qty > v_own then raise exception 'Only % can be taken off this job.', v_own; end if;
+  perform stock.move(p_item, 'return', p_qty, p_batch, p_job, null, p_note, null, p_job);
+  if p_to = 'gone' then perform stock.move(p_item, 'remove', -p_qty, p_batch, null, null, p_note, null, p_job);
+  elsif p_to = 'stock' then
+    perform stock.move(p_item, 'move', -p_qty, p_batch, null, null, p_note, null, p_job);
+    perform stock.move(p_item, 'move', p_qty, p_batch, null, null, p_note);
+  end if;
+end $$;
+
 -- Net parts on a job: taken minus returned.
 create or replace function public.admin_job_items(p_job uuid) returns json
 language plpgsql stable security definer set search_path = stock, pg_temp as $$
 begin
   perform stock.require_admin();
   return (select coalesce(json_agg(x order by x.stock_no collate stock.natural_order), '[]') from (
-    select i.stock_no, i.name, i.unit, -sum(m.delta) as qty,
-           string_agg(distinct t.name, ', ') as who, max(m.created_at) as last_at
+    select i.id as item_id, i.stock_no, i.name, i.unit, -sum(m.delta) as qty,
+           -- what can come back off: material that was the job's own
+           coalesce(-sum(m.delta) filter (where m.held_job_id = p_job), 0) as own,
+           string_agg(distinct coalesce(t.name, nullif(m.by_admin, ''), 'Admin'), ', ') as who,
+           string_agg(distinct nullif(m.note, ''), '; ') filter (where m.kind = 'take' and m.tech_id is null) as note, max(m.created_at) as last_at
       from movements m join items i on i.id = m.item_id left join techs t on t.id = m.tech_id
-     where m.job_id = p_job group by i.id) x);
+     where m.job_id = p_job group by i.id having sum(m.delta) <> 0) x);
 end $$;
 
 -- Undoes a take or return logged by mistake. Both rows stay in the history.
@@ -584,7 +668,7 @@ begin
     if found then
       update items set name = btrim(r->>'name'), category = coalesce(nullif(btrim(r->>'category'),''), category),
         location = coalesce(nullif(btrim(r->>'location'),''), location), unit = coalesce(nullif(btrim(r->>'unit'),''), unit),
-        min_qty = coalesce((r->>'min_qty')::int, min_qty), archived = false, is_sample = false, updated_at = now() where id = v_id;
+        min_qty = coalesce((r->>'min_qty')::int, min_qty), archived = false, job_only = false, is_sample = false, updated_at = now() where id = v_id;
       if v_qty is not null and v_qty <> v_now then perform stock.move(v_id, 'count', v_qty - v_now, b, null, null, 'CSV import'); end if;
       v_upd := v_upd + 1;
     else

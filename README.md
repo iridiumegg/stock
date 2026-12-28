@@ -51,7 +51,8 @@ iPhone XS and newer read the chip with no app. Android needs NFC turned on. On m
 
 - **Free plan pausing:** Supabase pauses free projects after about a week of low activity. You restore it from the Supabase dashboard. The paid plan does not pause.
 - **Backups:** the free plan has no daily backups. Use **Export CSV** on Inventory and History regularly.
-- **Stock and job material:** everything on the shelf is general stock or held for a job. Admins choose which under **Update > Received material**, and use **Move** to shift it between the two. At close-out, **Jobs > Parts > Move all to stock** clears what is left. Technicians can take from either; the history shows whose material it was.
+- **Stock and job material:** everything on the shelf is general stock or held for a job. Admins choose which under **Update > Received material**, and use **Move** to shift it between the two. At close-out, **Jobs > Material > Move all to stock** clears what is left. Technicians can take from either; the history shows whose material it was.
+- **Material ordered for a job:** **Jobs > Material > Add material**. It does not need to be in Inventory first, and stays out of that list (find it under **Ordered for jobs**). Choose whether it went straight to the job or is waiting in the stock room. **Take off** sends leftovers to general stock or removes a wrong entry.
 - **Returns** go back to the stock or job the parts came from.
 - **Stock cannot go below zero.** If the shelf has more than the app says, use **Update > Counted the shelf**.
 - **Returns are capped** at what that job took out. Leftovers from before the app go in through **Update > Received material**.

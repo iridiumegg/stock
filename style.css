@@ -122,6 +122,8 @@ dialog { border: 0; border-top: 8px solid var(--deep); border-radius: 6px; paddi
 dialog.big { width: min(760px, calc(100vw - 2rem)); }
 dialog::backdrop { background: rgb(30 40 44 / .55); }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+.mat { display: grid; grid-template-columns: 1.3fr 2fr .8fr .7fr; gap: .6rem; padding-bottom: .8rem; }
+.mat + .mat { border-top: 1px solid var(--pale); padding-top: .8rem; }
 .setup section { border-top: 1px solid var(--pale); padding: 1.4rem 0; display: grid; gap: .8rem; justify-items: start; }
 .setup code { display: block; max-width: 100%; overflow-wrap: anywhere; border: 1px solid var(--mid); border-radius: 6px; padding: .7rem .9rem; }
 
@@ -146,4 +148,5 @@ dialog::backdrop { background: rgb(30 40 44 / .55); }
   td.acts { grid-column: 1 / -1; text-align: left; padding-top: .5rem; white-space: normal; }
   td.acts .btn { margin: 0 .4rem 0 0; }
 }
+@media (max-width: 560px) { .mat { grid-template-columns: 1fr 1fr; } .mat label:nth-child(-n+2) { grid-column: 1 / -1; } }
 @media (max-width: 420px) { .two { grid-template-columns: 1fr; } }
