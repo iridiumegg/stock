@@ -1,4 +1,4 @@
-import { configured, makeClient, rpc, h, $, fmt, when, natural, matches, stockTag, toast, setupNeeded } from "./common.js?v=4";
+import { configured, makeClient, rpc, h, $, fmt, when, natural, matches, stockTag, toast, setupNeeded } from "./common.js?v=5";
 
 const app = $("#app");
 const db = configured ? makeClient(true) : null;
@@ -225,7 +225,7 @@ function addMaterial(j) {
   dialog(`<h2>Add material</h2><p>Job ${h(j.job_no)}, ${h(j.name)}</p><div id="mats">${line()}</div>
     <datalist id="parts">${state.items.filter((i) => !i.archived).map((i) => `<option value="${h(i.stock_no)}">${h(i.name)}</option>`).join("")}</datalist>
     <button type="button" class="btn line small" id="more" style="justify-self:start">Add another line</button>
-    <label class="field">Where is it<select name="where">${opts([["sent", "Went straight to the job"], ["held", "In the stock room, waiting for the job"]], "sent")}</select></label>
+    <label class="field">Where does it go<select name="where">${opts([["sent", "To the job"], ["held", "To the stock room"]], "sent")}</select></label>
     <label class="field">Note <small>optional, such as a PO number</small><input name="note" maxlength="300"></label>`, "Add to job", async (f) => {
     const lines = [...$("#mats").children].map((m) => Object.fromEntries([...m.querySelectorAll("input")].map((x) => [x.dataset.k, x.value.trim()]))).filter((l) => l.stock_no || l.name || l.qty);
     if (!lines.length) throw Object.assign(new Error("Enter a part number or a description, and a quantity."), { refused: true });
