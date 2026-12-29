@@ -19,7 +19,7 @@ export async function rpc(db, name, args = {}) {
   const offline = !refused && !/^PGRST/.test(code || "");
   const friendly = code === "P0001" || code === "28000" || (code === "42501" && /^Admin/.test(message));
   const err = new Error(offline ? "No connection to the stock room database. Check your signal and try again."
-    : friendly ? message : code === "23514" ? "One of those values is too long or not allowed."
+    : /^PGRST30[1-3]$/.test(code) ? "Your sign-in has expired. Reload the page and sign in again." : friendly ? message : code === "23514" ? "One of those values is too long or not allowed."
     : `Something went wrong. Try again. (${code || message || "unknown"})`);
   err.code = code; err.offline = offline; err.refused = refused;
   throw err;
@@ -40,13 +40,13 @@ export const store = {
   set(k, v) { try { v == null ? localStorage.removeItem("es2-stock-" + k) : localStorage.setItem("es2-stock-" + k, JSON.stringify(v)); } catch { /* private mode */ } },
 };
 
-export function toast(msg) {
+export function toast(msg, ms = 3500) {
   let t = $("#toast");
   if (!t) { t = document.createElement("div"); t.id = "toast"; t.setAttribute("role", "status"); }
   // A modal dialog covers the page, so the message goes inside it.
   ($("dialog[open]") || document.body).append(t);
   t.textContent = msg; t.hidden = false;
-  clearTimeout(toast.timer); toast.timer = setTimeout(() => { t.hidden = true; }, 3500);
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => { t.hidden = true; }, ms);
 }
 
 export const setupNeeded = `<div class="brandband"></div><main class="gate stack"><img class="logo" src="assets/logo.svg" alt="ES2">

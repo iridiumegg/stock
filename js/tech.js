@@ -1,4 +1,4 @@
-import { configured, makeClient, rpc, h, $, fmt, when, matches, stockTag, store, toast, setupNeeded } from "./common.js?v=5";
+import { configured, makeClient, rpc, h, $, fmt, when, matches, stockTag, store, toast, setupNeeded } from "./common.js?v=6";
 
 const app = $("#app");
 const db = configured ? makeClient(false) : null;

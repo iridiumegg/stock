@@ -1,4 +1,4 @@
-import { configured, makeClient, rpc, h, $, fmt, when, natural, matches, stockTag, toast, setupNeeded } from "./common.js?v=5";
+import { configured, makeClient, rpc, h, $, fmt, when, natural, matches, stockTag, toast, setupNeeded } from "./common.js?v=6";
 
 const app = $("#app");
 const db = configured ? makeClient(true) : null;
@@ -62,9 +62,15 @@ async function start() {
   app.innerHTML = `<div class="admin"><div class="side"><img class="logo" src="assets/logo.svg" alt="ES2"><nav aria-label="Admin">
     ${Object.entries(TABS).map(([k, v]) => `<button data-tab="${k}">${v}</button>`).join("")}</nav></div><main class="main"></main></div>`;
   render();
+  const left = draft.all(), names = left.map((k) => k === "receive" ? "a delivery (Inventory, Receive stock)" : ((j) => j && `material for job ${j.job_no} (Jobs${j.open ? "" : ", show Closed jobs"}, Add)`)(find("jobs", k))).filter(Boolean);
+  if (names.length) toast(`You have unfinished lists: ${names.join("; ")}. Open it to carry on.`.replace(/lists: ([^;]*)$/, "list: $1"), 9000);
 }
 
 async function refresh() { state = await call("admin_state"); render(); }
+// After a save. Losing the connection here must not read as "not saved".
+async function synced() {
+  try { await refresh(); return true; } catch { toast("Saved. The list on screen is out of date, so reload the page when you have a connection. Do not enter it again.", 12000); return false; }
+}
 
 function render() {
   app.querySelectorAll("[data-tab]").forEach((b) => b.dataset.tab === tab ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current"));
@@ -86,10 +92,11 @@ const sample = (x) => x.is_sample ? ' <span class="tag quiet">Sample</span>' : "
 const opts = (list, sel) => list.map(([v, l]) => `<option value="${h(v)}" ${v === sel ? "selected" : ""}>${h(l)}</option>`).join("");
 
 // --- Inventory --------------------------------------------------------------
+const categories = () => [...new Set(["Other", ...state.items.map((i) => i.category).filter(Boolean)])].sort();
 function inventory() {
-  const cats = [...new Set(state.items.map((i) => i.category).filter(Boolean))].sort();
+  const cats = categories();
   if (!cats.includes(inv.cat)) inv.cat = "";
-  main(`<div class="head"><h1>Inventory</h1><div class="row"><button class="btn line small" data-do="item-import">Import CSV</button><button class="btn line small" data-do="item-export">Export CSV</button><button class="btn small" data-do="item-new">Add part</button></div></div>
+  main(`<div class="head"><h1>Inventory</h1><div class="row"><button class="btn line small" data-do="item-import">Import CSV</button><button class="btn line small" data-do="item-export">Export CSV</button><button class="btn line small" data-do="item-new">Add part</button><button class="btn small" data-do="item-receive">Receive stock</button></div></div>
     <div class="filters"><input type="search" placeholder="Search part, stock #, bin or job #" aria-label="Search inventory" value="${h(inv.q)}">
     <select aria-label="Category" data-f="cat">${opts([["", "All categories"], ...cats.map((c) => [c, c])], inv.cat)}</select>
     <select aria-label="Show" data-f="show">${opts([["all", "All parts"], ["low", "Low or out"], ["held", "Held for jobs"], ["job", "Ordered for jobs"], ["archived", "Removed parts"]], inv.show)}</select>
@@ -97,27 +104,29 @@ function inventory() {
   wire(inv, drawInv); drawInv();
 }
 function invRows() {
-  return sortBy(state.items.filter((i) => i.archived === (inv.show === "archived") && (["archived", "held"].includes(inv.show) || i.job_only === (inv.show === "job")) && (inv.show !== "low" || stockTag(i)) && (inv.show !== "held" || i.held.length)
+  return sortBy(state.items.filter((i) => i.archived === (inv.show === "archived") && (["archived", "held"].includes(inv.show) || i.job_only === (inv.show === "job") || (inv.show === "all" && inv.q)) && (inv.show !== "low" || stockTag(i)) && (inv.show !== "held" || i.held.length)
     && (!inv.cat || i.category === inv.cat) && matches(`${i.stock_no} ${i.name} ${i.location} ${i.category} ${i.held.map((x) => x.job_no).join(" ")}`, inv.q)), inv);
 }
 function drawInv() {
   const rows = invRows();
   $("#t").innerHTML = rows.length ? `<table><thead><tr>${th(inv, "stock_no", "Stock #")}${th(inv, "name", "Part")}${th(inv, "category", "Category")}${th(inv, "location", "Bin")}${th(inv, "qty", "In stock", 1)}${th(inv, "min_qty", "Low at", 1)}<th></th></tr></thead><tbody>
     ${rows.map((i) => `<tr data-id="${i.id}"><td><b>${h(i.stock_no)}</b>${sample(i)}</td><td>${h(i.name)}</td><td>${h(i.category)}</td><td class="nw" data-l="Bin">${h(i.location) || "none"}</td>
-      <td class="num big"><b>${fmt(i.qty)}</b> ${h(i.unit)} ${stockTag(i)}${i.held.length ? `<br><span class="tag quiet">+${fmt(heldQty(i))} for jobs</span>` : ""}</td><td class="num" data-l="Low at">${fmt(i.min_qty)}</td>
+      <td class="num big"><b>${fmt(i.qty)}</b> ${h(i.unit)} ${i.job_only ? '<span class="tag quiet">Ordered for a job</span>' : stockTag(i)}${i.held.length ? `<br><span class="tag quiet">+${fmt(heldQty(i))} for jobs</span>` : ""}</td><td class="num" data-l="Low at">${fmt(i.min_qty)}</td>
       <td class="acts">${i.archived ? '<button class="btn line small" data-do="item-restore">Restore</button>' : '<button class="btn line small" data-do="item-adjust">Update</button><button class="btn line small" data-do="item-move">Move</button><button class="btn line small" data-do="item-edit">Edit</button>'}<button class="btn line small" data-do="item-history">History</button></td></tr>`).join("")}</tbody></table>`
     : `<p class="empty">${state.items.length ? "No parts match these filters." : "No parts yet. Add one, or import a CSV."}</p>`;
 }
 
 function itemDialog(i) {
-  const cats = [...new Set(state.items.map((x) => x.category).filter(Boolean))].sort();
+  const cats = categories();
   dialog(`<h2>${i ? "Edit part" : "Add part"}</h2>
-    <div class="two"><label class="field">Stock #<input name="stock_no" maxlength="40" required value="${h(i?.stock_no)}"></label><label class="field">Bin<input name="location" maxlength="40" value="${h(i?.location)}"></label></div>
+    <div class="two"><label class="field">Stock #${i ? "" : " <small>blank if none</small>"}<input name="stock_no" maxlength="40" ${i ? "required" : ""} value="${h(i?.stock_no)}"></label><label class="field">Bin<input name="location" maxlength="40" value="${h(i?.location)}"></label></div>
     <label class="field">Part name<input name="name" maxlength="160" required value="${h(i?.name)}"></label>
-    <div class="two"><label class="field">Category<input name="category" maxlength="60" list="cats" value="${h(i?.category)}"><datalist id="cats">${cats.map((c) => `<option>${h(c)}</option>`).join("")}</datalist></label><label class="field">Unit <small>ea, ft, box</small><input name="unit" maxlength="12" value="${h(i?.unit ?? "ea")}"></label></div>
+    <div class="two"><label class="field">Category<input name="category" maxlength="60" list="cats" value="${h(i ? i.category : "Other")}"><datalist id="cats">${cats.map((c) => `<option>${h(c)}</option>`).join("")}</datalist></label><label class="field">Unit <small>ea, ft, box</small><input name="unit" maxlength="12" value="${h(i?.unit ?? "ea")}"></label></div>
     <div class="two">${i ? "" : '<label class="field">Quantity on the shelf<input name="qty" type="number" min="0" max="9999999" step="1" value="0"></label>'}<label class="field">Mark low at<input name="min" type="number" min="0" max="9999999" step="1" value="${i?.min_qty ?? 0}"></label></div>
     ${i ? "" : `<label class="field">Belongs to<select name="job">${owners(null, "")}</select></label>`}`,
   i ? "Save part" : "Add part", async (f) => {
+    const x = !i && !state.items.some((s) => s.stock_no.toLowerCase() === f.stock_no.value.trim().toLowerCase()) && lookalikes(f.stock_no.value.trim(), f.name.value.trim())[0];
+    if (x && !confirm(`${label(x)} is already on the list. Add this as a separate part anyway?`)) return false;
     await call("admin_save_item", { p_id: i?.id ?? null, p_stock_no: f.stock_no.value, p_name: f.name.value, p_category: f.category.value, p_location: f.location.value, p_unit: f.unit.value, p_min: Number(f.min.value), p_qty: Number(f.qty?.value ?? 0), p_job: f.job?.value || null });
     toast(i ? "Part saved." : "Part added.");
   }, i && { label: "Remove part", run: async () => {
@@ -211,45 +220,145 @@ async function jobParts(j) {
   if ($("#release")) $("#release").onclick = async (e) => {
     if (!confirm(`Move everything held for job ${j.job_no} into general stock?`)) return;
     e.target.disabled = true;
-    try { await call("admin_release_job", { p_job: j.id }); d.close(); await refresh(); toast("Job material moved to general stock."); } catch (err) { e.target.disabled = false; toast(err.message); }
+    try { await call("admin_release_job", { p_job: j.id }); d.close(); if (await synced()) toast("Job material moved to general stock."); } catch (err) { e.target.disabled = false; toast(err.message); }
   };
 }
 const reopen = (j) => jobParts(find("jobs", j.id) ?? j).catch((e) => toast(e.message));
 
-// Material ordered for a job. It never has to be on the inventory list first.
-function addMaterial(j) {
-  const batch = crypto.randomUUID();
-  let tried = null;                     // what an unconfirmed try sent
-  const line = () => `<div class="mat"><label class="field">Part #<input data-k="stock_no" maxlength="40" list="parts" autocomplete="off"></label><label class="field">Description<input data-k="name" maxlength="160" autocomplete="off"></label>
-    <label class="field">Qty<input data-k="qty" type="number" min="1" max="9999999" step="1" inputmode="numeric"></label><label class="field">Unit<input data-k="unit" maxlength="12" placeholder="ea" autocomplete="off"></label></div>`;
-  dialog(`<h2>Add material</h2><p>Job ${h(j.job_no)}, ${h(j.name)}</p><div id="mats">${line()}</div>
-    <datalist id="parts">${state.items.filter((i) => !i.archived).map((i) => `<option value="${h(i.stock_no)}">${h(i.name)}</option>`).join("")}</datalist>
-    <button type="button" class="btn line small" id="more" style="justify-self:start">Add another line</button>
-    <label class="field">Where does it go<select name="where">${opts([["sent", "To the job"], ["held", "To the stock room"]], "sent")}</select></label>
-    <label class="field">Note <small>optional, such as a PO number</small><input name="note" maxlength="300"></label>`, "Add to job", async (f) => {
-    const lines = [...$("#mats").children].map((m) => Object.fromEntries([...m.querySelectorAll("input")].map((x) => [x.dataset.k, x.value.trim()]))).filter((l) => l.stock_no || l.name || l.qty);
-    if (!lines.length) throw Object.assign(new Error("Enter a part number or a description, and a quantity."), { refused: true });
-    const args = { p_job: j.id, p_lines: lines, p_sent: f.where.value === "sent", p_note: f.note.value, p_batch: batch }, now = JSON.stringify(args);
-    if (tried && tried !== now) throw new Error("Your first try may have saved. Cancel, then open the job to check before adding more.");
-    try { await call("admin_job_add", args); } catch (e) { if (!e.refused) tried = now; throw e; }
-    toast(`${fmt(lines.length)} ${lines.length === 1 ? "line" : "lines"} added to job ${j.job_no}.`);
-  }, null, () => reopen(j));
-  $("dialog").classList.add("big");
-  const more = () => { $("#mats").insertAdjacentHTML("beforeend", line()); $("#mats").lastElementChild.querySelector("input").focus(); };
-  $("#more").onclick = more;
-  // Enter goes to the next line instead of saving half a list.
-  $("#mats").onkeydown = (e) => { if (e.key !== "Enter") return; e.preventDefault(); const next = e.target.closest(".mat").nextElementSibling; if (next) $("input", next).focus(); else more(); };
-  // A part already on the list fills in its own name and unit.
-  $("#mats").oninput = (e) => {
-    if (e.target.dataset.k !== "stock_no") return;
-    const v = e.target.value.trim().toLowerCase(), row = e.target.closest(".mat"), name = $("[data-k=name]", row), unit = $("[data-k=unit]", row);
-    const same = state.items.filter((i) => i.name.toLowerCase() === v && !i.archived);
-    const i = v && (state.items.find((x) => x.stock_no.toLowerCase() === v) || (same.length === 1 && same[0]));
-    if (i) { name.value = i.name; unit.value = i.unit; } else if (name.disabled) name.value = unit.value = "";
-    name.disabled = unit.disabled = Boolean(i);
-  };
-  $("#mats input").focus();
+// The part a line refers to, found the way the database will: stock number, then a
+// name only one part has, then a removed part. Several = that name is shared.
+function onList(no, name) {
+  const key = (no || name).toLowerCase(), byNo = no && state.items.find((i) => i.stock_no.toLowerCase() === key);
+  if (byNo) return { i: byNo };
+  const named = key ? state.items.filter((i) => i.name.toLowerCase() === key) : [], live = named.filter((i) => !i.archived), same = live.length ? live : named;
+  return same.length > 1 ? { several: same } : { i: same[0] };
 }
+// Same thing typed another way: spacing, punctuation, letter O for zero, I or L for one.
+const plain = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "").replace(/o/g, "0").replace(/[il]/g, "1");
+function lookalikes(no, name) {
+  const keys = [no, name].map(plain).map((k) => (k.length > 2 ? k : null));
+  // Different part numbers often share a description, so with a number given the
+  // description only counts against names that are part numbers themselves.
+  const hit = state.items.filter((i) => { const a = plain(i.stock_no), b = plain(i.name); return (keys[0] && (keys[0] === a || keys[0] === b)) || (keys[1] && (keys[1] === a || (keys[1] === b && (!no || !/\s/.test(i.name))))); });
+  const live = hit.filter((i) => !i.archived);
+  return live.length ? live : hit;
+}
+const label = (i) => `${i.stock_no} ${i.name}${i.archived ? " (removed)" : ""}`;
+
+// An unfinished list survives a refresh in this tab, with its save number, so a
+// save that lost its reply still counts once.
+const draft = {
+  get(k) { try { return JSON.parse(sessionStorage.getItem("es2-draft-" + k)); } catch { return null; } },
+  set(k, v) { try { v ? sessionStorage.setItem("es2-draft-" + k, JSON.stringify(v)) : sessionStorage.removeItem("es2-draft-" + k); } catch { /* private mode */ } },
+  all() { try { return Object.keys(sessionStorage).filter((k) => k.startsWith("es2-draft-")).map((k) => k.slice(10)); } catch { return []; } },
+};
+
+// A list of material, for a job (j) or for the stock room. Nothing has to be on the
+// inventory list first: a line with no part number is an Other item.
+function materialDialog(j) {
+  const key = j ? j.id : "receive", old = draft.get(key), batch = old?.batch ?? crypto.randomUUID(), cats = categories();
+  let tried = old?.tried ?? null, edited = false, fresh = [];      // what an unconfirmed try sent; lines that got a new number
+  const line = () => `<div class="mat"><label class="field">Part #<input data-k="stock_no" maxlength="40" list="parts" autocomplete="off" placeholder="blank if none"></label><label class="field">Description<input data-k="name" maxlength="160" autocomplete="off"></label>
+    <label class="field">Qty<input data-k="qty" type="number" min="1" max="9999999" step="1" inputmode="numeric"></label><label class="field">Unit<input data-k="unit" maxlength="12" placeholder="ea" autocomplete="off"></label>
+    ${j ? "" : `<div class="two new" hidden><label class="field">Type<input data-k="category" maxlength="60" list="types" value="Other" autocomplete="off"></label><label class="field">Bin <small>optional</small><input data-k="location" maxlength="40" autocomplete="off"></label></div>`}
+    <div class="row hint"><span class="muted"><b class="n"></b> <span class="say" aria-live="polite"></span></span><button type="button" class="link" data-rm>Remove line</button></div></div>`;
+  const names = new Set();
+  dialog(`<h2>${j ? "Add material" : "Receive stock"}</h2><p>${j ? `Job ${h(j.job_no)}, ${h(j.name)}` : "Enter everything on the packing slip, then save once."}</p>${old ? '<p class="muted">This is the list you had not finished. Cancel discards it.</p>' : ""}<div id="mats">${line()}</div>
+    <datalist id="parts">${state.items.filter((i) => !i.archived).map((i) => `<option value="${h(i.stock_no)}">${h(i.name)}</option>${i.name === i.stock_no || names.has(i.name) || !names.add(i.name) ? "" : `<option value="${h(i.name)}">${h(i.stock_no)}</option>`}`).join("")}</datalist>
+    <datalist id="types">${cats.map((c) => `<option>${h(c)}</option>`).join("")}</datalist>
+    <div class="row"><button type="button" class="btn line small" id="more">Add another line</button><button type="button" class="btn line small" id="other">Add an Other item</button></div>
+    <p class="muted">Use Other for anything without a part number. Describe it, and the app gives it a number.</p>
+    ${j ? `<label class="field">Where does it go<select name="where">${opts([["sent", "To the job"], ["held", "To the stock room"]], "sent")}</select></label>` : `<label class="field">Who is it for<select name="job">${opts([["", "General stock"], ...openJobs().map((x) => [x.id, `Job ${x.job_no} ${x.name}`])], "")}</select></label>`}
+    <label class="field">Note <small>optional, such as a PO number</small><input name="note" maxlength="300"></label>`, j ? "Add to job" : "Receive", async (f) => {
+    rows().forEach((m) => { if (blank(m) && rows().length > 1) m.remove(); });
+    number();
+    if (blank(rows()[0])) throw Object.assign(new Error("Enter a part number or a description, and a quantity."), { refused: true });
+    // An untouched list goes again exactly as sent, even if its new parts are on the list by now.
+    const again = tried && !edited ? JSON.parse(tried) : null, lines = again ? again.p_lines : read();
+    const args = again ?? (j ? { p_job: j.id, p_lines: lines, p_sent: f.where.value === "sent", p_note: f.note.value, p_batch: batch } : { p_lines: lines, p_job: f.job.value || null, p_note: f.note.value, p_batch: batch }), now = JSON.stringify(args);
+    if (args.p_job === "?") throw Object.assign(new Error("That job was closed. Choose who this delivery is for."), { refused: true });
+    if (tried && tried !== now) throw new Error(`Your first try may have saved. Cancel, then check ${j ? "the job" : "History"} before adding more.`);
+    const odd = tried ? [] : lines.map((l, n) => {
+      const { i, several } = onList(l.stock_no, l.name), me = l.stock_no || l.name;
+      if (i || several) return null;
+      const x = lookalikes(l.stock_no, l.name).map(label), twin = lines.slice(0, n).findIndex((o) => { const it = o.stock_no || o.name; return plain(it) && plain(it) === plain(me) && it.toLowerCase() !== me.toLowerCase(); });
+      return x.length ? `Line ${n + 1}: ${me} looks like ${x.join(" or ")}` : twin >= 0 ? `Line ${n + 1}: ${me} looks like line ${twin + 1}` : null;
+    }).filter(Boolean);
+    if (odd.length && !confirm(`${odd.join("\n")}\n\nAdd as new items anyway?`)) return false;
+    fresh = lines.filter((l) => !l.stock_no && (again || !onList("", l.name).i)).map((l) => l.name.toLowerCase());
+    tried = now; keep();                 // remembered before sending, in case the page is closed mid-save
+    try { await call(j ? "admin_job_add" : "admin_receive", args); } catch (e) {
+      if (e.refused) { tried = null; keep(); }
+      const bad = rows()[Number(/^Line (\d+)/.exec(e.message)?.[1]) - 1];
+      if (bad) setTimeout(() => { $(".say", bad).innerHTML = `<span class="tag out bad">${h(e.message.replace(/^Line \d+: /, ""))}</span>`; bad.scrollIntoView({ block: "center" }); input(bad, /quantity/.test(e.message) ? "qty" : "stock_no").focus({ preventScroll: true }); });
+      throw e;
+    }
+    done = true; draft.set(key, null);
+    const count = `${fmt(lines.length)} ${lines.length === 1 ? "line" : "lines"}`;
+    toast(j ? `${count} added to job ${j.job_no}.` : `${count} received${f.job.value ? " for job " + find("jobs", f.job.value).job_no : ""}.`);
+  }, null, () => {
+    if (j) return reopen(j);
+    const got = state.items.filter((i) => !i.archived && /^(OTHER|JOB)-/.test(i.stock_no) && fresh.includes(i.name.toLowerCase()));
+    if (got.length) info(`<h2>Received</h2><p>These had no part number, so the app numbered them. Write it on the label.</p><ul class="lines">${got.map((i) => `<li><span>${h(i.name)}</span><b class="num">${h(i.stock_no)}</b></li>`).join("")}</ul>`, "");
+  });
+  const d = $("dialog"), form = $("form", d), mats = $("#mats"), rows = () => [...mats.children], input = (m, k) => $(`[data-k=${k}]`, m), val = (m, k) => input(m, k).value.trim();
+  let done = false;
+  const blank = (m) => !val(m, "stock_no") && !val(m, "name") && !val(m, "qty");
+  const number = () => rows().forEach((m, n) => { $(".n", m).textContent = `Line ${n + 1}.`; });
+  const read = () => rows().map((m) => { const o = Object.fromEntries(["stock_no", "name", "qty", "unit"].map((k) => [k, val(m, k)])); if (!j && !$(".new", m).hidden) Object.assign(o, { category: val(m, "category"), location: val(m, "location") }); return o; });
+  const keep = () => { if (!done) draft.set(key, rows().every(blank) && !tried ? null : { batch, tried, lines: read(), typed: rows().map((m) => ["name", "unit"].map((k) => { const el = input(m, k); return el.disabled ? el.typed ?? "" : el.value; })), to: form[j ? "where" : "job"].value, note: form.note.value }); };
+  d.classList.add("big");
+  // Half a packing slip is a lot to lose to a stray tap.
+  const leave = () => { if (!rows().every(blank) && !confirm("Close without saving these lines?")) return false; done = true; draft.set(key, null); return true; };
+  d.addEventListener("cancel", (e) => { if (!leave()) e.preventDefault(); });
+  $("[data-x]", d).onclick = () => { if (leave()) d.close(); };
+  const more = (k) => { let m = rows().at(-1); if (!blank(m)) { mats.insertAdjacentHTML("beforeend", line()); m = rows().at(-1); number(); } input(m, k).focus(); };
+  $("#more").onclick = () => more("stock_no");
+  $("#other").onclick = () => more("name");
+  mats.onclick = (e) => {
+    const m = e.target.closest(".mat"), use = e.target.closest("[data-use]");
+    if (use || e.target.closest("[data-rm]")) edited = true;
+    if (use) { input(m, "stock_no").value = use.dataset.use; check(m); keep(); input(m, "qty").focus(); }
+    if (!e.target.closest("[data-rm]")) return;
+    m.remove(); if (!rows().length) mats.innerHTML = line(); number(); keep();
+  };
+  // Enter (or a barcode scanner) steps through the line, then starts the next one. It never saves.
+  mats.onkeydown = (e) => {
+    if (e.key !== "Enter" || e.target.closest("button")) return;
+    e.preventDefault();
+    const m = e.target.closest(".mat"), k = e.target.dataset.k, next = m.nextElementSibling;
+    if (k === "stock_no" && !input(m, "name").disabled) input(m, "name").focus();
+    else if (k === "stock_no" || k === "name") input(m, "qty").focus();
+    else if (next) $("input", next).focus(); else more("stock_no");
+  };
+  // Say whether a line is a part we have or a new one, and fill in what we know.
+  // What was typed comes back if the match goes away (AAR on the way to AAR-200).
+  const lock = (el, v) => { if (!el.disabled) el.typed = el.value; el.value = v; el.disabled = true; };
+  const free = (el) => { if (el.disabled) { el.value = el.typed ?? ""; el.disabled = false; } };
+  const check = (m) => {
+    const name = input(m, "name"), unit = input(m, "unit"), extra = $(".new", m), no = val(m, "stock_no");
+    free(name);
+    const { i, several } = onList(no, name.value.trim());
+    if (i) { if (no) lock(name, i.name); lock(unit, i.unit); } else free(unit);
+    const isNew = !i && !several && Boolean(no || val(m, "name")), x = isNew ? lookalikes(no, val(m, "name")) : [];
+    if (extra) extra.hidden = !isNew;
+    $(".say", m).innerHTML = i ? `On the list: <b>${h(i.stock_no)}</b>, ${fmt(i.qty)} ${h(i.unit)} in stock${i.location ? ", bin " + h(i.location) : ""}${i.archived ? ". It was removed; this brings it back" : ""}.`
+      : several ? `More than one part has that name: ${several.map((s) => h(s.stock_no)).join(", ")}. Use the stock number.`
+      : x.length ? `<span class="ask">Did you mean</span> ${x.slice(0, 4).map((s) => `<button type="button" class="link" data-use="${h(s.stock_no)}">${h(label(s))}</button>, ${fmt(s.qty)} in stock`).join(" or ")}?`
+      : isNew ? `<b>New item.</b> ${no ? "Check the number if you expected it to be on the list." : "It gets its own number."}` : "";
+  };
+  form.oninput = (e) => { edited = true; if (["stock_no", "name"].includes(e.target.dataset.k)) check(e.target.closest(".mat")); keep(); };
+  if (old) {
+    mats.innerHTML = old.lines.map(line).join("") || line();
+    old.lines.forEach((l, n) => { for (const [k, v] of Object.entries(l)) input(rows()[n], k).value = v; [input(rows()[n], "name").value, input(rows()[n], "unit").value] = old.typed[n]; check(rows()[n]); });
+    const to = form[j ? "where" : "job"]; to.value = old.to;
+    if (to.selectedIndex < 0) { to.insertAdjacentHTML("afterbegin", '<option value="?">That job was closed. Choose again</option>'); to.value = "?"; }
+    form.note.value = old.note;
+  }
+  number();
+  $("input", mats).focus();
+}
+const addMaterial = (j) => materialDialog(j);
 
 function takeOff(j, r) {
   const batch = crypto.randomUUID();
@@ -318,7 +427,7 @@ async function loadHist(offset) {
   $("#t").innerHTML = histRows.length ? `<table><thead><tr>${th(hist, "time", "When")}${th(hist, "who", "Who")}<th>Action</th>${th(hist, "stock", "Stock #")}<th>Part</th><th class="num">Qty</th>${th(hist, "job", "Job")}<th></th></tr></thead><tbody>
     ${histRows.map((m) => `<tr data-id="${m.id}"><td>${h(when(m.created_at)).replace(/, (?=\d+:)/, '<br><span class="muted nw">')}</span></td><td><b>${h(m.who)}</b></td><td>${KIND[m.kind]}${m.note ? `<br><span class="muted">${h(m.note)}</span>` : ""}</td><td class="nw">${h(m.stock_no)}</td><td>${h(m.item)}</td>
       <td class="num big"><b>${signed(m.delta)}</b> ${h(m.unit)}</td><td>${where(m)}</td>
-      <td class="acts">${m.reversed ? '<span class="tag quiet">Undone</span>' : (m.kind === "take" || m.kind === "return") && !m.reverses_id ? '<button class="btn line small" data-do="hist-undo">Undo</button>' : ""}</td></tr>`).join("")}</tbody></table>
+      <td class="acts">${m.reversed ? '<span class="tag quiet">Undone</span>' : ["take", "return", "receive"].includes(m.kind) && !m.reverses_id ? '<button class="btn line small" data-do="hist-undo">Undo</button>' : ""}</td></tr>`).join("")}</tbody></table>
     <div class="row" style="margin-top:1rem"><span class="muted">Showing ${fmt(histRows.length)} of ${fmt(r.total)}</span>${histRows.length < r.total ? '<button class="btn line small" data-do="hist-more">Show more</button>' : ""}</div>` : '<p class="empty">No entries match these filters.</p>';
 }
 
@@ -349,7 +458,7 @@ function dialog(body, label, save, extra, after) {
   const run = async (fn) => {
     const btns = d.querySelectorAll("button"), a = $(".alert", d);
     btns.forEach((b) => { b.disabled = true; }); a.hidden = true;
-    try { if (await fn() !== false) { unsure = false; d.close(); await refresh(); after?.(); return; } } catch (e) {
+    try { if (await fn() !== false) { unsure = false; d.close(); if (await synced()) after?.(); return; } } catch (e) {
       unsure = true;
       if (!d.isConnected) toast(e.message); else { a.textContent = e.message; a.hidden = false; }
     }
@@ -421,14 +530,14 @@ function wire(s, draw) {
 }
 
 const actions = {
-  "item-new": () => itemDialog(), "item-edit": (id) => itemDialog(find("items", id)), "item-adjust": (id) => adjustDialog(find("items", id)), "item-move": (id) => moveDialog(find("items", id)),
+  "item-new": () => itemDialog(), "item-receive": () => materialDialog(), "item-edit": (id) => itemDialog(find("items", id)), "item-adjust": (id) => adjustDialog(find("items", id)), "item-move": (id) => moveDialog(find("items", id)),
   "item-history": (id) => openHistory({ item: id }), "item-import": () => importDialog("item"),
-  "item-restore": async (id) => { await call("admin_restore_item", { p_item: id }); toast("Part restored."); await refresh(); },
+  "item-restore": async (id) => { await call("admin_restore_item", { p_item: id }); toast("Part restored."); await synced(); },
   "item-export": () => download("es2-stock.csv", ["Stock #", "Part", "Category", "Bin", "In stock", "Unit", "Low at", "Held for jobs"], invRows().map((i) => [i.stock_no, i.name, i.category, i.location, i.qty, i.unit, i.min_qty, heldQty(i)])),
   "job-new": () => jobDialog(), "job-edit": (id) => jobDialog(find("jobs", id)), "job-parts": (id) => jobParts(find("jobs", id)), "job-add": (id) => addMaterial(find("jobs", id)), "job-import": () => importDialog("job"),
   "tech-new": () => techDialog(), "tech-edit": (id) => techDialog(find("techs", id)), "tech-history": (id) => openHistory({ tech: id }),
   "hist-more": () => loadHist(histRows.length), "hist-clear": () => openHistory({}),
-  "hist-undo": async (id) => { const m = histRows.find((x) => String(x.id) === id); if (!confirm(`Undo this entry? ${m.who}, ${fmt(Math.abs(m.delta))} ${m.unit} of ${m.item}. The stock count changes back, and both entries stay in the history.`)) return; await call("admin_reverse", { p_movement: m.id }); toast("Entry undone."); await refresh(); },
+  "hist-undo": async (id) => { const m = histRows.find((x) => String(x.id) === id); if (!confirm(`Undo this entry? ${m.who}, ${fmt(Math.abs(m.delta))} ${m.unit} of ${m.item}. The stock count changes back, and both entries stay in the history.`)) return; await call("admin_reverse", { p_movement: m.id }); toast("Entry undone."); await synced(); },
   "hist-export": async () => {
     const r = await call("admin_history", histArgs(10000, 0));
     download("es2-stock-history.csv", ["When", "Who", "Action", "Stock #", "Part", "Change", "Unit", "On hand after", "Used on job #", "Job", "Material of", "Note"], r.rows.map((m) => [when(m.created_at), m.who, KIND[m.kind], m.stock_no, m.item, m.delta, m.unit, m.qty_after, m.job_no, m.job, m.held_no ? "Job " + m.held_no : "Stock", m.note]));
@@ -439,7 +548,7 @@ const actions = {
   "chip-new": async () => { if (!confirm("Make a new address? The current chip stops working for sign-in until you rewrite it. Phones already signed in stay signed in.")) return; await call("admin_new_room_key"); await refresh(); toast("New address ready. Rewrite the chip now."); },
   "sample-clear": async () => { if (!confirm("Clear all sample data? Every sample part is deleted, along with anything technicians logged against it. This cannot be undone.")) return; await call("admin_clear_sample"); hist = freshHist(); await refresh(); toast("Sample data cleared."); },
   password: () => dialog('<h2>Change password</h2><label class="field">New password <small>12 characters or more</small><input type="password" name="password" minlength="12" autocomplete="new-password" required></label>', "Save password", async (f) => { const { error } = await db.auth.updateUser({ password: f.password.value }); if (error) throw new Error(error.message); toast("Password saved."); }),
-  signout: async () => { await db.auth.signOut({ scope: "local" }); showLogin(); },
+  signout: async () => { draft.all().forEach((k) => draft.set(k, null)); await db.auth.signOut({ scope: "local" }); showLogin(); },
 };
 const find = (list, id) => state[list].find((x) => x.id === id);
 

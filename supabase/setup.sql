@@ -332,8 +332,10 @@ language plpgsql security definer set search_path = stock, pg_temp as $$
 declare v_id uuid := p_id;
 begin
   perform stock.require_admin();
-  if btrim(coalesce(p_stock_no,'')) = '' or btrim(coalesce(p_name,'')) = '' then
-    raise exception 'Stock number and name are required.';
+  if btrim(coalesce(p_name,'')) = '' then raise exception 'A part name is required.'; end if;
+  if p_id is null and btrim(coalesce(p_stock_no,'')) = '' then p_stock_no := stock.next_no('OTHER'); end if;
+  if btrim(coalesce(p_stock_no,'')) = '' then
+    raise exception 'A stock number is required.';
   end if;
   if p_id is null then
     if coalesce(p_qty,0) < 0 then raise exception 'Quantity cannot be below zero.'; end if;
@@ -351,7 +353,8 @@ begin
   end if;
   return v_id;
 exception when unique_violation then
-  raise exception 'Stock number % is already used. Look under Ordered for jobs or Removed parts.', btrim(p_stock_no);
+  raise exception 'Stock number % is already used by "%"%.', btrim(p_stock_no), (select name from items where lower(stock_no) = lower(btrim(p_stock_no))),
+    (select case when archived then ', under Removed parts' when job_only then ', under Ordered for jobs' else '' end from items where lower(stock_no) = lower(btrim(p_stock_no)));
 end $$;
 
 -- receive adds p_qty, remove subtracts it, count sets the shelf quantity to it.
@@ -530,22 +533,40 @@ begin
         exists (select 1 from movements r where r.reverses_id = p.id)) order by n) from page p), '[]')));
 end $$;
 
--- Material ordered for a job. Parts not on the list yet are added as job-only
--- parts, which stay out of the inventory list. p_lines: [{"stock_no","name",
--- "qty","unit"}]; a part number or a description is enough. p_sent = it went
--- straight to the job; otherwise it is held in the stock room for the job.
-create or replace function public.admin_job_add(p_job uuid, p_lines jsonb, p_sent boolean, p_note text, p_batch uuid) returns integer
-language plpgsql security definer set search_path = stock, pg_temp as $$
-declare r jsonb; it items; v_no text; v_name text; v_unit text; v_found integer; n integer := 0;
+-- A number for something that has none: OTHER-0001, JOB-0001. Never reused, even
+-- if the item is renumbered later, so a shelf label never points at the wrong part.
+create sequence if not exists stock.other_seq;
+create sequence if not exists stock.job_part_seq;
+create or replace function stock.next_no(p_prefix text) returns text
+language plpgsql volatile security definer set search_path = stock, pg_temp as $$
+declare v text;
 begin
-  perform stock.require_admin();
+  loop
+    v := p_prefix || '-' || to_char(nextval(case p_prefix when 'JOB' then 'stock.job_part_seq' else 'stock.other_seq' end::regclass), 'FM00000000');
+    v := p_prefix || '-' || lpad(ltrim(split_part(v, '-', 2), '0'), greatest(4, length(ltrim(split_part(v, '-', 2), '0'))), '0');
+    exit when not exists (select 1 from items where upper(stock_no) = v);
+  end loop;
+  return v;
+end $$;
+
+-- Takes in a list of material. p_lines: [{"stock_no","name","qty","unit",
+-- "category","location"}]; a part number or a description is enough. Anything not
+-- on the list is added, under Other unless a type is given.
+-- No job = general stock. With a job, p_sent = straight to the job, otherwise it
+-- is held in the stock room for that job; new parts then stay out of inventory.
+create or replace function stock.take_in(p_job uuid, p_lines jsonb, p_sent boolean, p_note text, p_batch uuid) returns integer
+language plpgsql security definer set search_path = stock, pg_temp as $$
+declare r jsonb; it items; v_no text; v_name text; v_unit text; v_key text; v_found integer; n integer := 0;
+begin
   if p_batch is null then raise exception 'Refresh the page and try again.'; end if;
   perform pg_advisory_xact_lock(hashtextextended(p_batch::text, 0));
   if exists (select 1 from movements where batch_id = p_batch) then return 0; end if;
-  perform 1 from jobs where id = p_job for share;
-  if not found then raise exception 'That job no longer exists.'; end if;
+  if p_job is not null then
+    perform 1 from jobs where id = p_job for share;
+    if not found then raise exception 'That job no longer exists.'; end if;
+  end if;
   if p_lines is null or jsonb_typeof(p_lines) <> 'array' or jsonb_array_length(p_lines) not between 1 and 200 then
-    raise exception 'Add at least one line.';
+    raise exception 'Add at least one line, and no more than 200.';
   end if;
   perform pg_advisory_xact_lock(hashtextextended('stock.job_add', 0));  -- one at a time, so a new part is not added twice
   for r in select * from jsonb_array_elements(p_lines) loop
@@ -554,34 +575,52 @@ begin
     if v_no = '' and v_name = '' then raise exception 'Line %: enter a part number or a description.', n; end if;
     if coalesce(r->>'qty','') !~ '^[1-9][0-9]{0,6}$' then raise exception 'Line %: quantity must be a whole number above zero.', n; end if;
     it := null;
-    if v_no <> '' then
-      select * into it from items where lower(stock_no) = lower(v_no);
-      if not found then
-        -- The inventory list often has the maker's part number as the name.
-        select count(*) into v_found from items where lower(name) = lower(v_no) and not archived;
-        if v_found > 1 then raise exception 'Line %: more than one part is called %. Use its stock number.', n, v_no; end if;
-        select * into it from items where lower(name) = lower(v_no) and not archived;
+    if v_no <> '' then select * into it from items where lower(stock_no) = lower(v_no); end if;
+    if it.id is null then
+      -- The inventory list often has the maker's part number as the name.
+      v_key := lower(coalesce(nullif(v_no,''), v_name));
+      select count(*) into v_found from items where lower(name) = v_key and not archived;
+      if v_found > 1 then raise exception 'Line %: more than one part is called %. Use its stock number.', n, coalesce(nullif(v_no,''), v_name); end if;
+      select * into it from items where lower(name) = v_key and not archived;
+      if it.id is null then   -- a removed part comes back instead of being added twice
+        select count(*) into v_found from items where lower(name) = v_key;
+        if v_found > 1 then raise exception 'Line %: more than one removed part is called %. Use its stock number.', n, coalesce(nullif(v_no,''), v_name); end if;
+        select * into it from items where lower(name) = v_key;
       end if;
-    else
-      select * into it from items where job_only and not archived and lower(name) = lower(v_name) order by created_at limit 1;
     end if;
     if it.id is null then
-      if v_no = '' then
-        select 'JOB-' || lpad((coalesce(max(substring(stock_no from '^JOB-([0-9]{1,8})$')::int), 0) + 1)::text, 4, '0') into v_no from items;
-      end if;
-      insert into items (stock_no, name, unit, job_only) values (v_no, coalesce(nullif(v_name,''), v_no), coalesce(nullif(v_unit,''),'ea'), true) returning * into it;
+      insert into items (stock_no, name, unit, category, location, job_only)
+      values (case when v_no = '' then stock.next_no(case when p_job is null then 'OTHER' else 'JOB' end) else v_no end,
+        coalesce(nullif(v_name,''), v_no), coalesce(nullif(v_unit,''),'ea'), coalesce(nullif(btrim(r->>'category'),''),'Other'),
+        btrim(coalesce(r->>'location','')), p_job is not null) returning * into it;
     else
       if v_unit <> '' and lower(v_unit) <> lower(it.unit) then
         raise exception 'Line %: % is counted in "%", not "%".', n, it.stock_no, it.unit, v_unit;
       end if;
-      if it.archived then update items set archived = false, job_only = job_only or qty = 0 where id = it.id; end if;
+      if it.archived then update items set archived = false, job_only = p_job is not null and (job_only or qty = 0) where id = it.id; end if;
     end if;
     perform stock.move(it.id, 'receive', (r->>'qty')::int, p_batch, null, null, p_note, null, p_job);
-    if coalesce(p_sent, true) then
+    if p_job is not null and coalesce(p_sent, true) then
       perform stock.move(it.id, 'take', -(r->>'qty')::int, p_batch, p_job, null, p_note, null, p_job);
     end if;
   end loop;
   return n;
+end $$;
+
+create or replace function public.admin_job_add(p_job uuid, p_lines jsonb, p_sent boolean, p_note text, p_batch uuid) returns integer
+language plpgsql security definer set search_path = stock, pg_temp as $$
+begin
+  perform stock.require_admin();
+  if p_job is null then raise exception 'Choose a job.'; end if;
+  return stock.take_in(p_job, p_lines, p_sent, p_note, p_batch);
+end $$;
+
+-- A delivery into the stock room: general stock, or held for a job.
+create or replace function public.admin_receive(p_lines jsonb, p_job uuid, p_note text, p_batch uuid) returns integer
+language plpgsql security definer set search_path = stock, pg_temp as $$
+begin
+  perform stock.require_admin();
+  return stock.take_in(p_job, p_lines, false, p_note, p_batch);
 end $$;
 
 -- Takes job material back off the job. p_to: 'stock' = general stock,
@@ -629,8 +668,22 @@ declare m movements;
 begin
   perform stock.require_admin();
   select * into m from movements where id = p_movement;
-  if not found or m.kind not in ('take','return') or m.reverses_id is not null then
-    raise exception 'Only a take or return can be undone.';
+  if not found or m.kind not in ('take','return','receive') or m.reverses_id is not null then
+    raise exception 'Only a take, return or delivery can be undone.';
+  end if;
+  if m.kind = 'receive' then
+    perform 1 from items where id = m.item_id for update;
+    if exists (select 1 from movements where reverses_id = m.id) then raise exception 'That entry was already undone.'; end if;
+    if exists (select 1 from movements where item_id = m.item_id and id > m.id and kind = 'count' and held_job_id is not distinct from m.held_job_id) then
+      raise exception 'The shelf was counted after this, so the count is already right.';
+    end if;
+    if (case when m.held_job_id is null then (select qty from items where id = m.item_id)
+        else coalesce((select qty from job_stock where item_id = m.item_id and job_id = m.held_job_id), 0) end) < m.delta then
+      raise exception 'Some of this was used or moved since, so it cannot be undone. Fix it with Update, or Take off on the job.';
+    end if;
+    perform stock.move(m.item_id, 'remove', -m.delta, gen_random_uuid(), null, null,
+      (select name from admin where user_id = auth.uid()) || ' undid entry ' || m.id, m.id, m.held_job_id);
+    return;
   end if;
   if m.kind = 'take' then
     -- Undoing a take that was already returned would invent parts.
