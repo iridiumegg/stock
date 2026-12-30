@@ -104,9 +104,6 @@ alter table stock.movements add constraint movements_kind_check
 alter table stock.movements add column if not exists by_admin text not null default '';
 -- Ordered for a job and never in general stock, so kept out of the inventory list.
 alter table stock.items add column if not exists job_only boolean not null default false;
--- 'other' = a service call or warranty rather than a project.
-alter table stock.jobs add column if not exists kind text not null default 'project' check (kind in ('project', 'other'));
-alter table stock.jobs add column if not exists notes text not null default '' check (length(notes) <= 500);
 create index if not exists movements_item on stock.movements (item_id, id desc);
 create index if not exists movements_job on stock.movements (job_id, id desc);
 create index if not exists movements_tech on stock.movements (tech_id, id desc);
@@ -237,7 +234,7 @@ begin
     'items', (select coalesce(json_agg(json_build_object('id', id, 'stock_no', stock_no, 'name', name,
         'category', category, 'location', location, 'unit', unit, 'qty', qty, 'min_qty', min_qty, 'job_only', job_only, 'held', stock.held(id))
         order by stock_no collate stock.natural_order), '[]') from items where not archived),
-    'jobs', (select coalesce(json_agg(json_build_object('id', id, 'job_no', job_no, 'name', name, 'notes', notes)
+    'jobs', (select coalesce(json_agg(json_build_object('id', id, 'job_no', job_no, 'name', name)
         order by job_no collate stock.natural_order desc), '[]') from jobs where open),
     'recent_jobs', (select coalesce(json_agg(job_id order by last desc), '[]') from (
         select m.job_id, max(m.id) as last from movements m join jobs j on j.id = m.job_id and j.open
@@ -414,64 +411,6 @@ begin
   perform stock.move(p_item, 'move', p_qty, b, null, null, p_note, null, p_to);
 end $$;
 
--- Jobs that have this part out on them now: taken minus returned.
-create or replace function public.admin_item_jobs(p_item uuid) returns json
-language plpgsql stable security definer set search_path = stock, pg_temp as $$
-begin
-  perform stock.require_admin();
-  return (select coalesce(json_agg(x order by x.job_no collate stock.natural_order desc), '[]') from (
-    select j.id as job_id, j.job_no, j.name, j.open, -sum(m.delta) as qty from movements m join jobs j on j.id = m.job_id
-     where m.item_id = p_item group by j.id having sum(m.delta) < 0) x);
-end $$;
-
--- Moves a part between any two of: general stock (no job), held in the stock room
--- for a job (p_*_on false), and out on a job (p_*_on true).
-create or replace function public.admin_transfer(p_item uuid, p_from uuid, p_from_on boolean, p_to uuid, p_to_on boolean,
-  p_qty integer, p_note text, p_batch uuid) returns void
-language plpgsql security definer set search_path = stock, pg_temp as $$
-declare r record; v_left integer := p_qty; v_out bigint; q integer; v_own uuid; v_to uuid;
-  f_on boolean := p_from is not null and coalesce(p_from_on, false); t_on boolean := p_to is not null and coalesce(p_to_on, false);
-begin
-  perform stock.require_admin();
-  if p_batch is null then raise exception 'Refresh the page and try again.'; end if;
-  perform pg_advisory_xact_lock(hashtextextended(p_batch::text, 0));
-  if exists (select 1 from movements where batch_id = p_batch) then return; end if;
-  if p_qty is null or p_qty < 1 then raise exception 'Enter a quantity.'; end if;
-  if p_from is not distinct from p_to and f_on = t_on then raise exception 'Choose two different places.'; end if;
-  if p_to is not null then
-    perform 1 from jobs where id = p_to for share;
-    if not found then raise exception 'That job no longer exists.'; end if;
-  end if;
-  perform 1 from items where id = p_item for update;
-  if not found then raise exception 'That part no longer exists.'; end if;
-  if f_on then
-    select coalesce(-sum(delta), 0) into v_out from movements where item_id = p_item and job_id = p_from;
-    if v_out < p_qty then raise exception 'Only % on job %.', greatest(v_out, 0), (select job_no from jobs where id = p_from); end if;
-  end if;
-  for r in
-    select null::uuid as own, p_qty::bigint as n, 0 as ord where not f_on
-    union all
-    -- Comes back to whoever owned it, the job's own material first.
-    select m.held_job_id, -sum(m.delta), case when m.held_job_id = p_from then 1 when m.held_job_id is null then 2 else 3 end
-      from movements m where f_on and m.item_id = p_item and m.job_id = p_from group by m.held_job_id having sum(m.delta) < 0
-    order by ord, own
-  loop
-    exit when v_left = 0;
-    q := least(r.n, v_left); v_left := v_left - q;
-    v_own := case when f_on then r.own else p_from end;
-    if f_on then perform stock.move(p_item, 'return', q, p_batch, p_from, null, p_note, null, v_own); end if;
-    -- Stock used on a job stays stock's, so leftovers come back to stock.
-    v_to := case when t_on and v_own is null then null else p_to end;
-    if v_own is distinct from v_to then
-      perform stock.move(p_item, 'move', -q, p_batch, null, null, p_note, null, v_own);
-      perform stock.move(p_item, 'move', q, p_batch, null, null, p_note, null, v_to);
-    end if;
-    if t_on then perform stock.move(p_item, 'take', -q, p_batch, p_to, null, p_note, null, v_to); end if;
-  end loop;
-  if v_left > 0 then raise exception 'Only % on that job.', p_qty - v_left; end if;
-  if not t_on then update items set archived = false where id = p_item and archived; end if;
-end $$;
-
 -- Job close-out: everything still held for a job goes to general stock.
 create or replace function public.admin_release_job(p_job uuid) returns integer
 language plpgsql security definer set search_path = stock, pg_temp as $$
@@ -503,38 +442,17 @@ create or replace function public.admin_restore_item(p_item uuid) returns void
 language plpgsql security definer set search_path = stock, pg_temp as $$
 begin perform stock.require_admin(); update items set archived = false, updated_at = now() where id = p_item; end $$;
 
-drop function if exists public.admin_save_job(uuid, text, text, boolean);
-create or replace function public.admin_save_job(p_id uuid, p_job_no text, p_name text, p_open boolean,
-  p_kind text default null, p_notes text default null) returns void
+create or replace function public.admin_save_job(p_id uuid, p_job_no text, p_name text, p_open boolean) returns void
 language plpgsql security definer set search_path = stock, pg_temp as $$
 begin
   perform stock.require_admin();
-  if btrim(coalesce(p_name,'')) = '' and p_kind = 'other' then p_name := 'Other'; end if;
   if btrim(coalesce(p_job_no,'')) = '' or btrim(coalesce(p_name,'')) = '' then
     raise exception 'Job number and name are required.';
   end if;
-  if p_id is null then
-    insert into jobs (job_no, name, open, kind, notes) values (btrim(p_job_no), btrim(p_name), coalesce(p_open,true), coalesce(p_kind,'project'), btrim(coalesce(p_notes,'')));
-  else
-    update jobs set job_no = btrim(p_job_no), name = btrim(p_name), open = coalesce(p_open,true), kind = coalesce(p_kind, kind),
-      notes = coalesce(btrim(p_notes), notes), is_sample = false where id = p_id;
+  if p_id is null then insert into jobs (job_no, name, open) values (btrim(p_job_no), btrim(p_name), coalesce(p_open,true));
+  else update jobs set job_no = btrim(p_job_no), name = btrim(p_name), open = coalesce(p_open,true), is_sample = false where id = p_id;
   end if;
 exception when unique_violation then raise exception 'Job number % already exists.', btrim(p_job_no);
-end $$;
-
--- A service call or warranty, by its number or title. Finds it or adds it.
-create or replace function public.admin_other_job(p_no text, p_notes text default '') returns uuid
-language plpgsql security definer set search_path = stock, pg_temp as $$
-declare j jobs;
-begin
-  perform stock.require_admin();
-  if btrim(coalesce(p_no,'')) = '' then raise exception 'Enter a service number or title.'; end if;
-  insert into jobs (job_no, name, kind, notes) values (btrim(p_no), 'Other', 'other', btrim(coalesce(p_notes,'')))
-    on conflict (lower(job_no)) do nothing;
-  select * into j from jobs where lower(job_no) = lower(btrim(p_no));
-  if not j.open then raise exception 'Job % is closed. Reopen it under Jobs first.', j.job_no; end if;
-  if j.notes = '' and btrim(coalesce(p_notes,'')) <> '' then update jobs set notes = btrim(p_notes) where id = j.id; end if;
-  return j.id;
 end $$;
 
 create or replace function public.admin_remove_job(p_id uuid) returns text
@@ -761,7 +679,7 @@ begin
     end if;
     if (case when m.held_job_id is null then (select qty from items where id = m.item_id)
         else coalesce((select qty from job_stock where item_id = m.item_id and job_id = m.held_job_id), 0) end) < m.delta then
-      raise exception 'Some of this was used or moved since, so it cannot be undone. Fix it with Update, or Move or Remove on the job.';
+      raise exception 'Some of this was used or moved since, so it cannot be undone. Fix it with Update, or Take off on the job.';
     end if;
     perform stock.move(m.item_id, 'remove', -m.delta, gen_random_uuid(), null, null,
       (select name from admin where user_id = auth.uid()) || ' undid entry ' || m.id, m.id, m.held_job_id);
