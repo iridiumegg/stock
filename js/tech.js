@@ -1,4 +1,4 @@
-import { configured, makeClient, rpc, h, $, fmt, when, matches, stockTag, store, toast, setupNeeded } from "./common.js?v=6";
+import { configured, makeClient, rpc, h, $, fmt, when, matches, stockTag, store, toast, setupNeeded } from "./common.js?v=7";
 
 const app = $("#app");
 const db = configured ? makeClient(false) : null;
@@ -203,9 +203,9 @@ function jobScreen() {
   app.innerHTML = top("Which job?", "Back", "back") + `<main class="page stack">${noticeBox()}
     <input type="search" placeholder="Search job number or name" aria-label="Search jobs" value="${h(jobQuery)}"><div id="jobs" class="jobs"></div></main>`;
   const draw = () => {
-    const btn = (j) => `<button data-job="${j.id}"><b>${h(j.job_no)}</b>${h(j.name)}</button>`;
+    const btn = (j) => `<button data-job="${j.id}"><b>${h(j.job_no)}</b>${h(j.name)}${j.notes ? `<br><span class="muted">${h(j.notes)}</span>` : ""}</button>`;
     const recent = jobQuery ? [] : state.recent_jobs.map((id) => state.jobs.find((j) => j.id === id)).filter(Boolean);
-    const rest = state.jobs.filter((j) => !recent.includes(j) && matches(`${j.job_no} ${j.name}`, jobQuery));
+    const rest = state.jobs.filter((j) => !recent.includes(j) && matches(`${j.job_no} ${j.name} ${j.notes}`, jobQuery));
     $("#jobs").innerHTML = (recent.length ? `<h2>Your recent jobs</h2>${recent.map(btn).join("")}<h2 style="margin-top:1.5rem">All open jobs</h2>` : "")
       + (rest.map(btn).join("") || (recent.length ? "" : `<p class="empty">${state.jobs.length ? "No open job matches that." : "There are no open jobs. Ask the admin to add one."}</p>`));
   };
